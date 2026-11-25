@@ -38,7 +38,13 @@
 #define COUCH_DISK_VERSION_13 13
 // Version 14 adds position of previous header and support for encryption
 #define COUCH_DISK_VERSION_14 14
-#define COUCH_DISK_VERSION_CURRENT COUCH_DISK_VERSION_14
+// Version 15 changes the format of encrypted data chunks (random nonce,
+// offset authenticated as associated data, per-segment keys). The file
+// header is the same as version 14. A version 14 file opened for writing is
+// upgraded to version 15 in place, in which case it contains both version 14
+// and version 15 encrypted data chunks. Version 14 data is never written.
+#define COUCH_DISK_VERSION_15 15
+#define COUCH_DISK_VERSION_CURRENT COUCH_DISK_VERSION_15
 
 // Conservative estimate; just for sanity check
 #define MAX_DB_HEADER_SIZE 1024
@@ -109,6 +115,8 @@ struct tree_file {
 
     ~tree_file();
 
+    cb::crypto::SymmetricCipher& get_cipher(cs_off_t offset);
+
     uint64_t pos{0};
     FileOpsInterface* ops{nullptr};
     couch_file_handle handle{nullptr};
@@ -117,8 +125,17 @@ struct tree_file {
     couchstore_error_info_t lastError{COUCHSTORE_SUCCESS};
     crc_mode_e crc_mode{CRC_UNKNOWN};
     tree_file_options options;
-    std::unique_ptr<cb::crypto::SymmetricCipher> cipher;
+    std::vector<std::unique_ptr<cb::crypto::SymmetricCipher>> ciphers;
+    std::string cipher_key;
     std::string cipher_keyid;
+    // used for testing
+    // Size of the segments using separate keys for version 15 data chunks.
+    // Must be a multiple of COUCH_BLOCK_SIZE (only changed by tests).
+    uint64_t cipher_interval = 1UL << 30;
+    cb::crypto::Cipher cipher_kind = cb::crypto::Cipher::None;
+    // Whether version 14 data chunks may be read (set for files using
+    // metadata version 0, i.e. created as or upgraded from version 14)
+    bool cipher_read_legacy = false;
 };
 
 struct node_pointer {

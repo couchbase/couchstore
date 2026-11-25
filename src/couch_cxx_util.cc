@@ -218,7 +218,7 @@ Header getHeader(Db& db) {
 }
 
 bool isEncrypted(const Db& db) {
-    return db.file.cipher != nullptr;
+    return db.file.cipher_kind != cb::crypto::Cipher::None;
 }
 
 std::string_view getEncryptionKeyId(const Db& db) {

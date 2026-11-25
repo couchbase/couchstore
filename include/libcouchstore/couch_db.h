@@ -1255,12 +1255,14 @@ struct LIBCOUCHSTORE_API Header {
         /// Version 13 adds a timestamp to the header
         V13 = 13,
         /// Version 14 supports encryption
-        V14 = 14
+        V14 = 14,
+        /// Version 15 changes the encrypted data chunk format
+        V15 = 15
     };
 
     /// The version number for the header
     Version version;
-    /// The timestamp for the commit (only valid for V13 and V14)
+    /// The timestamp for the commit (only valid for V13 and later)
     uint64_t timestamp;
     /// The sequence number used for updates in the header
     uint64_t updateSeqNum;

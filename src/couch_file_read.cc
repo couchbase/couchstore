@@ -17,6 +17,7 @@
 #include "log_last_internal_error.h"
 #include "util.h"
 
+#include <cbcrypto/key_derivation.h>
 #include <gsl/gsl-lite.hpp>
 
 static void stop_trace() {
@@ -106,13 +107,51 @@ couchstore_error_t tree_file::close() {
     crc_mode = CRC_UNKNOWN;
     options = {};
     path.clear();
-    cipher.reset();
+    ciphers.clear();
+    cipher_key.clear();
     cipher_keyid.clear();
+    cipher_kind = cb::crypto::Cipher::None;
+    cipher_read_legacy = false;
     return errcode;
 }
 
 tree_file::~tree_file() {
     (void)close();
+}
+
+cb::crypto::SymmetricCipher& tree_file::get_cipher(cs_off_t offset) {
+    // Index 0 is the file key (version 14 chunks), index N+1 is the key for
+    // segment N. cipher_interval is a multiple of the block size, so a chunk
+    // at a block boundary maps to the same segment whether it is read from
+    // the boundary or from one byte ahead.
+    const uint64_t idx =
+            (offset < 0) ? 0
+                         : (static_cast<uint64_t>(offset) / cipher_interval) +
+                                   1;
+    if (idx < ciphers.size() && ciphers[idx]) {
+        return *ciphers[idx];
+    }
+    std::unique_ptr<cb::crypto::SymmetricCipher> cipher;
+    if (idx == 0) {
+        cipher = cb::crypto::SymmetricCipher::create(cipher_kind, cipher_key);
+    } else {
+        std::array<char, 19 + 8> context;
+        const auto counter = encode_raw64(idx);
+        static_assert(sizeof(counter) == 8);
+        memcpy(context.data(), "couchstore/segment/", 19);
+        memcpy(context.data() + 19, &counter, sizeof(counter));
+        cipher = cb::crypto::SymmetricCipher::create(
+                cipher_kind,
+                cb::crypto::deriveKey(cipher_key.size(),
+                                      cipher_key,
+                                      "SegmentKey",
+                                      {context.data(), context.size()}));
+    }
+    if (idx >= ciphers.size()) {
+        ciphers.resize(idx + 1);
+    }
+    ciphers[idx] = std::move(cipher);
+    return *ciphers[idx];
 }
 
 /** Read bytes from the database file, skipping over the header-detection bytes at every block
@@ -150,51 +189,81 @@ static couchstore_error_t read_skipping_prefixes(tree_file *file,
  * uint32_t value with only its highest bit set
  *
  * Used to set/test/mask that bit when dealing with chunk lengths.
- * Unencrypted data chunk lengths should have the highest bit set,
- * to differentiate them from header chunks and encrypted data chunks.
+ * Unencrypted data chunk lengths have the highest bit set, to
+ * differentiate them from header chunks. Encrypted data chunk lengths
+ * have it clear for version 14 chunks and set for version 15 chunks.
+ * Whether data chunks are encrypted is determined by the metadata header,
+ * not by this bit.
  */
 constexpr uint32_t high_bit_set = 0x80000000;
 
 static int pread_encrypted(tree_file* file, cs_off_t pos, char** ret_ptr) {
     const auto initPos = pos;
 
-    uint32_t chunkLen;
-    auto err = read_skipping_prefixes(file, &pos, sizeof(chunkLen), &chunkLen);
-    if (err < 0) {
-        return err;
-    }
-    chunkLen = ntohl(chunkLen);
-    const size_t macSize = file->cipher->getMacSize();
-    if ((chunkLen & high_bit_set) || (chunkLen < macSize)) {
-        log_last_internal_error(
-                "Couchstore::pread_encrypted() "
-                "Invalid chunk length:%u pos:%" PRId64,
-                chunkLen,
-                initPos);
-        stop_trace();
-        return COUCHSTORE_ERROR_CORRUPT;
-    }
-
-    // pread_* return a cb_malloc:ed pointer.
-    // Manage the pointer with unique_ptr until it can be successfully returned.
-    std::unique_ptr<char, cb_free_deleter> buf{
-            reinterpret_cast<char*>(cb_malloc(chunkLen))};
-    if (!buf) {
-        return COUCHSTORE_ERROR_ALLOC_FAIL;
-    }
-    err = read_skipping_prefixes(file, &pos, chunkLen, buf.get());
-    if (err < 0) {
-        return err;
-    }
-
     try {
-        const size_t msgSize = chunkLen - macSize;
-        // Decrypt inplace
-        file->cipher->decrypt(offset2nonce(initPos),
-                              {buf.get(), msgSize},
-                              {buf.get() + msgSize, macSize},
-                              {buf.get(), msgSize});
+        uint32_t chunkLen;
+        auto err =
+                read_skipping_prefixes(file, &pos, sizeof(chunkLen), &chunkLen);
+        if (err < 0) {
+            return err;
+        }
+        chunkLen = ntohl(chunkLen);
+        const bool legacy = !(chunkLen & high_bit_set);
+        if (legacy && !file->cipher_read_legacy) {
+            log_last_internal_error(
+                    "Couchstore::pread_encrypted() "
+                    "Legacy chunk length:%u pos:%" PRId64,
+                    chunkLen,
+                    initPos);
+            stop_trace();
+            return COUCHSTORE_ERROR_CORRUPT;
+        }
+        auto& cipher = file->get_cipher(legacy ? -1 : initPos);
+        const size_t nonceSize = cipher.getNonceSize();
+        const size_t macSize = cipher.getMacSize();
+        const size_t minSize = legacy ? macSize : macSize + nonceSize;
+        const auto chunkSize = chunkLen & ~high_bit_set;
+        if (chunkSize < minSize) {
+            log_last_internal_error(
+                    "Couchstore::pread_encrypted() "
+                    "Invalid chunk length:%u pos:%" PRId64,
+                    chunkLen,
+                    initPos);
+            stop_trace();
+            return COUCHSTORE_ERROR_CORRUPT;
+        }
 
+        // pread_* return a cb_malloc:ed pointer.
+        // Manage the pointer with unique_ptr until it can be successfully
+        // returned.
+        std::unique_ptr<char, cb_free_deleter> buf{
+                reinterpret_cast<char*>(cb_malloc(chunkSize))};
+        if (!buf) {
+            return COUCHSTORE_ERROR_ALLOC_FAIL;
+        }
+        err = read_skipping_prefixes(file, &pos, chunkSize, buf.get());
+        if (err < 0) {
+            return err;
+        }
+
+        const size_t msgSize = chunkSize - minSize;
+        if (legacy) {
+            // Decrypt inplace
+            cipher.decrypt(offset2nonce(initPos),
+                           {buf.get(), msgSize},
+                           {buf.get() + msgSize, macSize},
+                           {buf.get(), msgSize});
+        } else {
+            // Layout: ciphertext, MAC, nonce.
+            // Offset authenticated as Associated Data
+            const auto ad = encode_raw64(offset2nonce(initPos));
+            // Decrypt inplace
+            cipher.decrypt({buf.get() + msgSize + macSize, nonceSize},
+                           {buf.get(), msgSize},
+                           {buf.get() + msgSize, macSize},
+                           {buf.get(), msgSize},
+                           {reinterpret_cast<const char*>(&ad), sizeof(ad)});
+        }
         *ret_ptr = buf.release();
         return gsl::narrow<int>(msgSize);
     } catch (const cb::crypto::MacVerificationError& ex) {
@@ -226,7 +295,7 @@ static int pread_bin_internal(tree_file *file,
                               char **ret_ptr,
                               uint32_t max_header_size)
 {
-    if (file->cipher && !max_header_size) {
+    if (file->cipher_kind != cb::crypto::Cipher::None && !max_header_size) {
         return pread_encrypted(file, pos, ret_ptr);
     }
 

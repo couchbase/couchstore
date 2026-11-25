@@ -170,7 +170,7 @@ couchstore_error_t cb::couchstore::compact(
     }
     target->header.purge_ptr = source.header.purge_ptr;
 
-    if (target->file.cipher) {
+    if (target->file.cipher_kind != cb::crypto::Cipher::None) {
         error_pass(ctx.tree_writer.enable_encryption());
     }
 

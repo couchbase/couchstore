@@ -177,15 +177,17 @@ static couchstore_error_t find_header_at_pos(Db *db, cs_off_t pos)
     db->header.position = pos;
     db->header.disk_version = decode_raw08(header_buf.v12_raw->version);
 
-    // Only 14, 13, 12 and 11 are valid
+    // Only 15, 14, 13, 12 and 11 are valid
     // (Use an explicit version list to make sure people re-evaluate this list
     // when the format change)
     //
+    // Version 15 changes the encrypted data chunk format (same header as 14)
     // Version 14 adds position of previous header and support for encryption
     // Version 13 adds a timestamp
     // Version 12 use CRC32C
     // Version 11 use CRC32
     switch (db->header.disk_version) {
+    case COUCH_DISK_VERSION_15:
     case COUCH_DISK_VERSION_14:
         header_size = sizeof(raw_file_header_v14);
         error_unless(header_len >= header_size, COUCHSTORE_ERROR_CORRUPT);
@@ -359,6 +361,14 @@ static couchstore_error_t db_write_header_impl(Db* db,
 }
 
 couchstore_error_t db_write_header(Db* db, DiskBlockType block_type) {
+    if (db->header.disk_version == COUCH_DISK_VERSION_14) {
+        // Version 14 data is never written, so any header written must be
+        // at least version 15. This upgrades a version 14 file in place on
+        // its first commit, and also covers the in-memory header having
+        // been read back from an older version 14 header (e.g. by
+        // couchstore_rewind_db_header).
+        db->header.disk_version = COUCH_DISK_VERSION_15;
+    }
     switch (db->header.disk_version) {
     case COUCH_DISK_VERSION_11:
     case COUCH_DISK_VERSION_12:
@@ -372,6 +382,7 @@ couchstore_error_t db_write_header(Db* db, DiskBlockType block_type) {
         db->header.have_metadata_header = false;
         // FALL THROUGH
     case COUCH_DISK_VERSION_14:
+    case COUCH_DISK_VERSION_15:
         return db_write_header_impl(db, block_type);
     default:
         log_last_internal_error("db_write_header: unexpected version:%" PRIu8,
@@ -479,7 +490,7 @@ static std::string derive_encryption_key(
  */
 static couchstore_error_t read_and_set_encryption_key(
         Db* db, const cb::couchstore::EncryptionKeyGetter& encryptionKeyCB) {
-    if (db->file.cipher) {
+    if (db->file.cipher_kind != cb::crypto::Cipher::None) {
         log_last_internal_error(
                 "Couchstore::read_and_set_encryption_key() "
                 "Cipher already initialized");
@@ -551,19 +562,29 @@ static couchstore_error_t read_and_set_encryption_key(
             // encrypted with the shared key.
             auto cipher = cb::crypto::SymmetricCipher::create(
                     kdk->cipher, kdk->derivationKey);
-            // The key used for encrypting/decrypting data chunks
-            auto fileKey = cipher->decrypt(metadata.fileKeyContext, kdk->id);
-            cipher = cb::crypto::SymmetricCipher::create(kdk->cipher,
-                                                         std::move(fileKey));
-            db->file.cipher_keyid = kdk->id;
-            db->file.cipher = std::move(cipher);
+            db->file.cipher_key =
+                    cipher->decrypt(metadata.fileKeyContext, kdk->id);
         } else {
             // Later versions use key derivation. The context is random bytes.
-            db->file.cipher = cb::crypto::SymmetricCipher::create(
-                    kdk->cipher,
-                    derive_encryption_key(*kdk, metadata.fileKeyContext));
-            db->file.cipher_keyid = kdk->id;
+            db->file.cipher_key =
+                    derive_encryption_key(*kdk, metadata.fileKeyContext);
         }
+        db->file.cipher_keyid = kdk->id;
+        db->file.cipher_kind = kdk->cipher;
+
+        // Metadata version 0 is the only one used by version 14 files, so
+        // only those (and those upgraded from version 14 to 15) may contain
+        // version 14 data chunks.
+        db->file.cipher_read_legacy = (metadata.version == 0);
+        if (db->header.disk_version == COUCH_DISK_VERSION_14 &&
+            !db->file.cipher_read_legacy) {
+            log_last_internal_error(
+                    "Couchstore::read_and_set_encryption_key() "
+                    "Version 14 file with metadata version %u",
+                    static_cast<unsigned>(metadata.version));
+            return COUCHSTORE_ERROR_CORRUPT;
+        }
+
         return COUCHSTORE_SUCCESS;
     } catch (const std::bad_alloc&) {
         return COUCHSTORE_ERROR_ALLOC_FAIL;
@@ -616,10 +637,14 @@ static couchstore_error_t create_metadata_header(
             return COUCHSTORE_ERROR_INVALID_ARGUMENTS;
         }
 
-        // Initialize a cipher with the file key
-        db->file.cipher = cb::crypto::SymmetricCipher::create(
-                key->cipher, std::move(fileKey));
+        // Initialize the file key; ciphers are created on demand
+        db->file.cipher_key = std::move(fileKey);
         db->file.cipher_keyid = key->id;
+        db->file.cipher_kind = key->cipher;
+        // New files only contain version 15 data chunks, but metadata
+        // version 0 implies that version 14 chunks are accepted
+        db->file.cipher_read_legacy = (key->derivationMethod ==
+                                       cb::crypto::KeyDerivationMethod::NoDerivation);
 
         // Serialized metadata
         std::string meta;
@@ -962,7 +987,8 @@ couchstore_error_t couchstore_open_db_ex(
         error_pass(static_cast<couchstore_error_t>(db->file.pos));
     }
 
-    if (db->header.have_metadata_header && !db->file.cipher) {
+    if (db->header.have_metadata_header &&
+        db->file.cipher_kind == cb::crypto::Cipher::None) {
         error_pass(read_and_set_encryption_key(db, encryptionKeyCB));
     }
 

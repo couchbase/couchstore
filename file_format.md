@@ -64,7 +64,14 @@ The data in the file (above the block level) is grouped into
 variable-length **chunks**.  All chunks are prefixed with their length
 as a 32-bit big endian integer, followed by the [CRC32][CRC32] checksum
 of the data. The CRC32 is *not* included in the length. The data chunk
-length has its highest bit set.
+length has its highest bit set, to differentiate data chunks from header
+chunks.
+
+This describes unencrypted data chunks. Encrypted data chunks have a
+different layout (see "Encrypted Data Chunks"), where the highest bit of
+the length instead distinguishes version 14 from version 15 chunks.
+Whether a file's data chunks are encrypted is determined by its metadata
+header, not by this bit.
 
 length   | content
 ---------|--------
@@ -76,14 +83,48 @@ followed by the body data
 ## Encrypted Data Chunks
 
 Similarly to plain data chunks, encrypted chunks are prefixed with the
-ciphertext length as a 32-bit big endian integer. The highest bit is
-*not* set. The length is followed by the ciphertext, which includes
-the MAC tag. No extra checksum is included.
+ciphertext length as a 32-bit big endian integer. The highest bit
+selects the chunk format: it is *not* set for version 14 chunks, and set
+for version 15 chunks. The length is followed by the ciphertext, which
+includes the MAC tag. No extra checksum is included.
 
-A per-file random key is used, which is generated when creating the
-file.
+Only version 15 chunks are written. A file of version 15 written from
+scratch only contains version 15 chunks. A version 14 file is upgraded
+to version 15 in place when it is written to: chunks written before the
+upgrade remain version 14 chunks, all chunks written afterwards are
+version 15 chunks, and all file headers written afterwards (starting
+with the next commit) have version 15.
 
-### AES-256-GCM cipher
+Version 14 chunks are only accepted if the file uses metadata header
+version 0, as version 1 is never used by version 14 files.
+
+### Version 15 chunks
+
+length  | content
+--------|--------
+32 bits | Length of the following (highest bit set)
+...     | Ciphertext
+...     | MAC tag (128 bits for AES-256-GCM)
+...     | Random nonce (96 bits for AES-256-GCM)
+
+The offset of the chunk in the file, adjusted as described for the
+version 14 nonce below, is authenticated as Associated Data as a 64-bit
+big endian integer. This binds the chunk to its position in the file.
+
+The file is split into segments of 1 GiB (by the chunk's offset). Each
+segment N has its own key, derived from the file key using KBKDF
+HMAC/SHA2-256/Counter. The Label is "SegmentKey" and the Context is
+"couchstore/segment/" followed by N + 1 as a 64-bit big endian integer.
+This bounds the number of chunks encrypted by any key with a random
+nonce.
+
+### Version 14 chunks
+
+A per-file key is used, which is obtained as described in the metadata
+header section. The ciphertext is suffixed by the MAC tag, and the nonce
+is derived from the chunk's offset as follows.
+
+#### AES-256-GCM cipher
 
 GCM is used with a 96-bit (12-byte) nonce/IV. The ciphertext is suffixed
 by a 16-byte MAC tag.
@@ -121,11 +162,14 @@ Version 14 introduces support for encryption and adds the position of
 the previous header to the file header. The position is all ones if
 there is no previous header.
 
+Version 15 changes the format of encrypted data chunks (see "Encrypted
+Data Chunks"). The file header itself is the same as version 14.
+
 Values in the body of a file header:
 
 length  | content
 --------|--------
-8 bits  | File format version (currently 14)
+8 bits  | File format version (currently 15)
 48 bits | Sequence number of next update.
 48 bits | Purge counter.
 48 bits | Purged documents pointer. (unused)
@@ -162,13 +206,14 @@ master key. The context is then the encrypted file key prefixed by the
 random nonce and suffixed by the MAC tag. The key ID is Authenticated as
 Associated Data.
 
-This method is known as key wrapping.
+This method is known as key wrapping. It is the only method used by
+version 14 files.
 
 ### Metadata Header Version 1
 
 The per-file encryption key is derived from the master key using
 KBKDF HMAC/SHA2-256/Counter. The Label is "FileKey" and the Context
-is "couchstore/" + `File Key Context`.
+is "couchstore/" + `File Key Context`. Only used by version 15 files.
 
 ## B-Tree Format
 

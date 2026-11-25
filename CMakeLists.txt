@@ -394,6 +394,9 @@ SET_TARGET_PROPERTIES(couchstore_internal_gtest PROPERTIES
 TARGET_INCLUDE_DIRECTORIES(couchstore_internal_gtest
                            PRIVATE
                            ${CMAKE_CURRENT_BINARY_DIR}/include)
+TARGET_COMPILE_DEFINITIONS(couchstore_internal_gtest
+                           PRIVATE
+                           COUCHSTORE_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
 
 TARGET_LINK_LIBRARIES(couchstore_internal_gtest
                       ${COUCHSTORE_GTEST_LIBRARIES}
