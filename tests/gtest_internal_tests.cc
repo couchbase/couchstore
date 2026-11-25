@@ -33,6 +33,8 @@
 #include <fmt/format.h>
 #include <queue>
 #include <random>
+#include <string_view>
+#include <vector>
 
 /**
  * Note: below internal Couchstore header files should be located
@@ -2166,4 +2168,82 @@ TEST(MemorySafetyTest, DbInfoUndersizedIdReduceValue) {
 
     // Prevent db_header destructor from freeing our stack-allocated pointer
     db.header.by_id_root = nullptr;
+}
+
+namespace {
+/**
+ * Bit-at-a-time reference implementation of the (reflected) CRC-32 used
+ * for CRC32 mode. It is intentionally simple and independent of any lookup
+ * tables or hardware acceleration.
+ */
+uint32_t referenceCrc32(const uint8_t* buf, size_t len) {
+    uint32_t crc = 0xffffffff;
+    for (size_t idx = 0; idx < len; ++idx) {
+        crc ^= buf[idx];
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc >> 1) ^ (0xedb88320U & (0U - (crc & 1U)));
+        }
+    }
+    return ~crc;
+}
+
+uint32_t crc32Checksum(std::string_view data) {
+    return get_checksum(
+            reinterpret_cast<const uint8_t*>(data.data()), data.size(), CRC32);
+}
+
+uint32_t clientHash(std::string_view key) {
+    return client_hash_crc32(reinterpret_cast<const uint8_t*>(key.data()),
+                             key.size());
+}
+} // namespace
+
+/** Verify the well known CRC-32 check values (and that this isn't CRC-32C) */
+TEST(Crc32Test, KnownValues) {
+    EXPECT_EQ(0x00000000U, crc32Checksum(""));
+    EXPECT_EQ(0xe8b7be43U, crc32Checksum("a"));
+    // The standard CRC-32 check value (CRC-32C would be 0xe3069283)
+    EXPECT_EQ(0xcbf43926U, crc32Checksum("123456789"));
+    EXPECT_EQ(0x414fa339U,
+              crc32Checksum("The quick brown fox jumps over the lazy dog"));
+}
+
+/**
+ * client_hash_crc32 maps keys to vBuckets the same way as the clients so
+ * the result must never change
+ */
+TEST(Crc32Test, ClientHash) {
+    EXPECT_EQ(3187U, clientHash("foo"));
+    EXPECT_EQ(20662U, clientHash("user::0000001"));
+    EXPECT_EQ(449U, clientHash("pymc0"));
+}
+
+/**
+ * Compare against the reference implementation for all lengths up to a few
+ * KiB and with different alignments, to cover all of the code paths used by
+ * the accelerated implementations (short tails, blocks, unaligned starts).
+ * Also verify that perform_integrity_check() accepts a CRC-32 checksum for
+ * both CRC32 and CRC_UNKNOWN (fallback after CRC-32C) mode.
+ */
+TEST(Crc32Test, MatchesReferenceImplementation) {
+    std::mt19937 generator(0xc0ffee);
+    std::uniform_int_distribution<int> distribution(0, 255);
+    std::vector<uint8_t> data(4096 + 16);
+    for (auto& byte : data) {
+        byte = static_cast<uint8_t>(distribution(generator));
+    }
+
+    for (size_t offset = 0; offset < 16; ++offset) {
+        for (size_t len = 0; len <= 4096; ++len) {
+            const auto* ptr = data.data() + offset;
+            const auto expected = referenceCrc32(ptr, len);
+            ASSERT_EQ(expected, get_checksum(ptr, len, CRC32))
+                    << "offset: " << offset << " len: " << len;
+            ASSERT_EQ(1, perform_integrity_check(ptr, len, expected, CRC32))
+                    << "offset: " << offset << " len: " << len;
+            ASSERT_EQ(1,
+                      perform_integrity_check(ptr, len, expected, CRC_UNKNOWN))
+                    << "offset: " << offset << " len: " << len;
+        }
+    }
 }
