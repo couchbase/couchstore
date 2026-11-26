@@ -14,10 +14,16 @@
 #include "crypto.h"
 #include "internal.h"
 #include "iobuffer.h"
+#include "iovec_util.h"
 #include "log_last_internal_error.h"
 #include "util.h"
 
+#include <folly/small_vector.h>
 #include <gsl/gsl-lite.hpp>
+
+#include <algorithm>
+#include <optional>
+#include <span>
 
 static void stop_trace() {
     PHOSPHOR_INSTANCE.stop();
@@ -115,34 +121,99 @@ tree_file::~tree_file() {
     (void)close();
 }
 
-/** Read bytes from the database file, skipping over the header-detection bytes at every block
-    boundary. */
-static couchstore_error_t read_skipping_prefixes(tree_file *file,
-                                                 cs_off_t *pos,
-                                                 ssize_t len,
-                                                 void *dst) {
-    if (*pos % COUCH_BLOCK_SIZE == 0) {
-        ++*pos;
-    }
+/**
+ * Read bytes from the database file, skipping over the header-detection
+ * bytes (block prefixes) at every block boundary.
+ *
+ * The data and the block prefixes are read with a single scatter read
+ * (data straight into dst, and the block prefixes into a separate array)
+ * instead of one read per block.
+ *
+ * @param file the file to read from
+ * @param pos the position to read from; on success updated to the position
+ *            following the data (skipping a block prefix located there)
+ * @param len number of bytes of data to read
+ * @param dst where to store the data
+ * @param expected_prefix if set, verify that all block prefixes read
+ *                        (located within the data) have this value
+ */
+static couchstore_error_t read_skipping_prefixes(
+        tree_file* file,
+        cs_off_t* pos,
+        size_t len,
+        void* dst,
+        std::optional<DiskBlockType> expected_prefix = {}) {
+    // Build the list of segments to read into; block prefixes are
+    // marked with a nullptr and get their storage assigned once we know
+    // how many there are.
+    folly::small_vector<iovec, 8> segments;
+    size_t num_prefixes = 0;
+    const cs_off_t start = *pos;
+    cs_off_t end = start;
+    auto* out = static_cast<char*>(dst);
     while (len > 0) {
-        ssize_t read_size = COUCH_BLOCK_SIZE - (*pos % COUCH_BLOCK_SIZE);
-        if (read_size > len) {
-            read_size = len;
+        if (end % COUCH_BLOCK_SIZE == 0) {
+            segments.push_back({nullptr, 1});
+            ++num_prefixes;
+            ++end;
+            continue;
         }
-        ssize_t got_bytes = file->ops->pread(&file->lastError, file->handle,
-                                             dst, read_size, *pos);
+        const size_t chunk = std::min(
+                len, size_t(COUCH_BLOCK_SIZE - (end % COUCH_BLOCK_SIZE)));
+        segments.push_back({out, chunk});
+        out += chunk;
+        len -= chunk;
+        end += chunk;
+    }
+
+    folly::small_vector<uint8_t, 8> prefixes(num_prefixes);
+    auto next_prefix = prefixes.begin();
+    for (auto& segment : segments) {
+        if (segment.iov_base == nullptr) {
+            segment.iov_base = &*next_prefix++;
+        }
+    }
+
+    std::span<iovec> pending(segments.data(), segments.size());
+    cs_off_t offset = start;
+    while (!pending.empty()) {
+        const auto got_bytes =
+                file->ops->preadv(&file->lastError,
+                                  file->handle,
+                                  pending.data(),
+                                  gsl::narrow<int>(pending.size()),
+                                  offset);
         if (got_bytes < 0) {
-            return (couchstore_error_t) got_bytes;
+            return (couchstore_error_t)got_bytes;
         } else if (got_bytes == 0) {
             return COUCHSTORE_ERROR_READ;
         }
-        *pos += got_bytes;
-        len -= got_bytes;
-        dst = (char*)dst + got_bytes;
-        if (*pos % COUCH_BLOCK_SIZE == 0) {
-            ++*pos;
+        iovec_advance(pending, got_bytes);
+        offset += got_bytes;
+    }
+
+    if (expected_prefix) {
+        for (const auto prefix : prefixes) {
+            if (prefix != uint8_t(*expected_prefix)) {
+                log_last_internal_error(
+                        "Couchstore::read_skipping_prefixes() "
+                        "Invalid block prefix:%u expected:%u pos:%" PRId64
+                        " len:%" PRId64,
+                        unsigned(prefix),
+                        unsigned(*expected_prefix),
+                        start,
+                        end - start);
+                stop_trace();
+                return COUCHSTORE_ERROR_CORRUPT;
+            }
         }
     }
+
+    // Skip the block prefix if we ended at a block boundary
+    if (end % COUCH_BLOCK_SIZE == 0) {
+        ++end;
+    }
+    *pos = end;
     return COUCHSTORE_SUCCESS;
 }
 
@@ -159,7 +230,8 @@ static int pread_encrypted(tree_file* file, cs_off_t pos, char** ret_ptr) {
     const auto initPos = pos;
 
     uint32_t chunkLen;
-    auto err = read_skipping_prefixes(file, &pos, sizeof(chunkLen), &chunkLen);
+    auto err = read_skipping_prefixes(
+            file, &pos, sizeof(chunkLen), &chunkLen, DiskBlockType::Data);
     if (err < 0) {
         return err;
     }
@@ -182,7 +254,8 @@ static int pread_encrypted(tree_file* file, cs_off_t pos, char** ret_ptr) {
     if (!buf) {
         return COUCHSTORE_ERROR_ALLOC_FAIL;
     }
-    err = read_skipping_prefixes(file, &pos, chunkLen, buf.get());
+    err = read_skipping_prefixes(
+            file, &pos, chunkLen, buf.get(), DiskBlockType::Data);
     if (err < 0) {
         return err;
     }
@@ -236,7 +309,17 @@ static int pread_bin_internal(tree_file *file,
         uint32_t crc32;
     } info;
 
-    couchstore_error_t err = read_skipping_prefixes(file, &pos, sizeof(info), &info);
+    // Headers don't have a well defined block prefix in the continuation
+    // blocks (couchstore_commit_ex writes them as Data and only flips the
+    // first block prefix to Header, other paths use the header's block
+    // type), so only verify the block prefixes for data chunks
+    std::optional<DiskBlockType> expected_prefix;
+    if (!max_header_size) {
+        expected_prefix = DiskBlockType::Data;
+    }
+
+    couchstore_error_t err = read_skipping_prefixes(
+            file, &pos, sizeof(info), &info, expected_prefix);
     if (err < 0) {
         return err;
     }
@@ -274,7 +357,8 @@ static int pread_bin_internal(tree_file *file,
     if (!buf) {
         return COUCHSTORE_ERROR_ALLOC_FAIL;
     }
-    err = read_skipping_prefixes(file, &pos, info.chunk_len, buf);
+    err = read_skipping_prefixes(
+            file, &pos, info.chunk_len, buf, expected_prefix);
 
     if (!err && !perform_integrity_check(
                         buf, info.chunk_len, info.crc32, file->crc_mode)) {

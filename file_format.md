@@ -56,7 +56,14 @@ storing data.
 Above the block level, these prefix bytes are invisible and simply
 skipped. So a data value that spans a block boundary will be written out
 with a zero byte inserted at the boundary, and this byte will be removed
-when reading the value.
+when reading the value. As the prefix bytes are not covered by the
+chunk's checksum, readers verify that every prefix byte within a data
+chunk is zero and treat anything else as corruption.
+
+The prefix bytes of the blocks following the first block of a file
+header have no well defined value (a header is written as data and only
+the prefix of its first block is updated once the header has been synced
+to disk), and they are not verified.
 
 ## Data Chunks
 

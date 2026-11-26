@@ -15,6 +15,8 @@
  */
 #pragma once
 
+// struct iovec for preadv()/pwritev() (defined by folly on Windows)
+#include <folly/portability/IOVec.h>
 #include <folly/portability/SysTypes.h>
 #include <folly/portability/Windows.h>
 #include <cstdint>
@@ -189,6 +191,52 @@ public:
     virtual ssize_t pwrite(couchstore_error_info_t* errinfo,
                            couch_file_handle handle, const void* buf,
                            size_t nbytes, cs_off_t offset) = 0;
+
+    /**
+     * Read a contiguous range of the file starting at the given offset
+     * into multiple memory segments (scatter read, like preadv(2)).
+     *
+     * Optional - the default implementation reads the range in bounded
+     * chunks into a temporary buffer by using pread() and distributes the
+     * data into the segments, so wrapping implementations are not
+     * required to override it. Implementations with access to a native
+     * scatter read should override it to avoid the copy.
+     *
+     * @param handle file handle to read from
+     * @param iov the memory segments to fill (in order)
+     * @param iovcnt number of entries in iov
+     * @param offset where to read from
+     * @return number of bytes read (which may be less than the total
+     *         size of all segments), or a value < 0 if an error occurred
+     */
+    virtual ssize_t preadv(couchstore_error_info_t* errinfo,
+                           couch_file_handle handle,
+                           const iovec* iov,
+                           int iovcnt,
+                           cs_off_t offset);
+
+    /**
+     * Write multiple memory segments to a contiguous range of the file
+     * starting at the given offset (gather write, like pwritev(2)).
+     *
+     * Optional - the default implementation copies the segments in
+     * bounded chunks into a temporary buffer and writes them by using
+     * pwrite(), so wrapping implementations are not required to
+     * override it. Implementations with access to a native gather write
+     * should override it to avoid the copy.
+     *
+     * @param handle file handle to write to
+     * @param iov the memory segments to write (in order)
+     * @param iovcnt number of entries in iov
+     * @param offset where to write to
+     * @return number of bytes written (which may be less than the total
+     *         size of all segments), or a value < 0 if an error occurred
+     */
+    virtual ssize_t pwritev(couchstore_error_info_t* errinfo,
+                            couch_file_handle handle,
+                            const iovec* iov,
+                            int iovcnt,
+                            cs_off_t offset);
 
     /**
      * Find the end of the file.

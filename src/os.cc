@@ -30,8 +30,18 @@
 #include <phosphor/phosphor.h>
 #include <platform/cbassert.h>
 
-#include <cerrno>
 #include <sys/types.h>
+#include <sys/uio.h>
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <climits>
+#include <cstddef>
+#include <cstring>
+
+#ifndef IOV_MAX
+#define IOV_MAX 1024
+#endif
 
 #undef LOG_IO
 #ifdef LOG_IO
@@ -66,6 +76,16 @@ public:
     ssize_t pwrite(couchstore_error_info_t* errinfo,
                    couch_file_handle handle, const void* buf,
                    size_t nbytes, cs_off_t offset) override;
+    ssize_t preadv(couchstore_error_info_t* errinfo,
+                   couch_file_handle handle,
+                   const iovec* iov,
+                   int iovcnt,
+                   cs_off_t offset) override;
+    ssize_t pwritev(couchstore_error_info_t* errinfo,
+                    couch_file_handle handle,
+                    const iovec* iov,
+                    int iovcnt,
+                    cs_off_t offset) override;
     cs_off_t goto_eof(couchstore_error_info_t* errinfo,
                       couch_file_handle handle) override;
     couchstore_error_t sync(couchstore_error_info_t* errinfo,
@@ -102,6 +122,20 @@ private:
     {
         return reinterpret_cast<File*>(handle);
     }
+
+    /**
+     * Common handling after a (successful) write of rv bytes at the
+     * given offset of the data described by iov: optionally validate
+     * the data on disk, and perform periodic sync.
+     *
+     * @return rv on success, or a negative couchstore_error_t
+     */
+    ssize_t post_write(couchstore_error_info_t* errinfo,
+                       couch_file_handle handle,
+                       const iovec* iov,
+                       int iovcnt,
+                       ssize_t rv,
+                       cs_off_t offset);
 };
 
 ssize_t PosixFileOps::pread(couchstore_error_info_t* errinfo,
@@ -156,6 +190,17 @@ ssize_t PosixFileOps::pwrite(couchstore_error_info_t* errinfo,
         return (ssize_t) COUCHSTORE_ERROR_WRITE;
     }
 
+    iovec iov{const_cast<void*>(buf), nbyte};
+    return post_write(errinfo, handle, &iov, 1, rv, offset);
+}
+
+ssize_t PosixFileOps::post_write(couchstore_error_info_t* errinfo,
+                                 couch_file_handle handle,
+                                 const iovec* iov,
+                                 int iovcnt,
+                                 ssize_t rv,
+                                 cs_off_t offset) {
+    auto* file = to_file(handle);
     if (file->write_validation_enabled) {
         /* read the rv bytes or 8K bytes written and compare to verify that
            we read what we wrote */
@@ -166,11 +211,13 @@ ssize_t PosixFileOps::pwrite(couchstore_error_info_t* errinfo,
         cs_off_t read_offset = offset;
         while (len > 0) {
             ssize_t got_bytes = ::pread(file->fd, read_buf, len, read_offset);
-            if ((file->tracing_enabled) && (got_bytes <= 0)) {
-                TRACE_INSTANT1("couchstore_write",
-                               "pwrite_verify_CRC_mismatch",
-                               "read_offset",
-                               read_offset);
+            if (got_bytes <= 0) {
+                if (file->tracing_enabled) {
+                    TRACE_INSTANT1("couchstore_write",
+                                   "pwrite_verify_CRC_mismatch",
+                                   "read_offset",
+                                   read_offset);
+                }
                 break;
             }
             len -= got_bytes;
@@ -178,8 +225,21 @@ ssize_t PosixFileOps::pwrite(couchstore_error_info_t* errinfo,
             read_buf = (char*)read_buf + got_bytes;
         }
 
-        uint32_t write_crc32 = get_checksum(
-                static_cast<const uint8_t*>(buf), len_to_read, CRC32C);
+        // Gather the (first part of the) data we tried to write
+        std::array<char, 8192> written;
+        size_t gathered = 0;
+        for (int ii = 0; ii < iovcnt && gathered < len_to_read; ++ii) {
+            size_t n = std::min(iov[ii].iov_len, len_to_read - gathered);
+            if (n > 0) { // empty segments may have a null iov_base
+                memcpy(written.data() + gathered, iov[ii].iov_base, n);
+            }
+            gathered += n;
+        }
+
+        uint32_t write_crc32 =
+                get_checksum(reinterpret_cast<const uint8_t*>(written.data()),
+                             len_to_read,
+                             CRC32C);
         uint32_t read_crc32 = get_checksum(
                 reinterpret_cast<const uint8_t*>(tmp), len_to_read, CRC32C);
 
@@ -207,6 +267,58 @@ ssize_t PosixFileOps::pwrite(couchstore_error_info_t* errinfo,
     }
 
     return rv;
+}
+
+ssize_t PosixFileOps::preadv(couchstore_error_info_t* errinfo,
+                             couch_file_handle handle,
+                             const iovec* iov,
+                             int iovcnt,
+                             cs_off_t offset) {
+    auto* file = to_file(handle);
+    // The kernel rejects requests with more than IOV_MAX segments; return
+    // a short read instead and let the caller continue.
+    iovcnt = std::min(iovcnt, IOV_MAX);
+    ssize_t rv;
+    do {
+        rv = ::preadv(
+                file->fd, iov, iovcnt, offset);
+    } while (rv == -1 && errno == EINTR);
+
+    if (rv < 0) {
+        save_errno(errinfo);
+        return (ssize_t)COUCHSTORE_ERROR_READ;
+    }
+    return rv;
+}
+
+ssize_t PosixFileOps::pwritev(couchstore_error_info_t* errinfo,
+                              couch_file_handle handle,
+                              const iovec* iov,
+                              int iovcnt,
+                              cs_off_t offset) {
+    auto* file = to_file(handle);
+    // The kernel rejects requests with more than IOV_MAX segments; return
+    // a short write instead and let the caller continue.
+    iovcnt = std::min(iovcnt, IOV_MAX);
+    ssize_t rv;
+    do {
+        rv = ::pwritev(
+                file->fd, iov, iovcnt, offset);
+    } while (rv == -1 && errno == EINTR);
+
+    if (rv < 0) {
+        if (file->tracing_enabled) {
+            TRACE_INSTANT2("couchstore_write",
+                           "pwritev_failure",
+                           "offset",
+                           offset,
+                           "iovcnt",
+                           iovcnt);
+        }
+        save_errno(errinfo);
+        return (ssize_t)COUCHSTORE_ERROR_WRITE;
+    }
+    return post_write(errinfo, handle, iov, iovcnt, rv, offset);
 }
 
 couchstore_error_t PosixFileOps::open(couchstore_error_info_t* errinfo,

@@ -18,80 +18,127 @@
 #include "crc32.h"
 #include "crypto.h"
 #include "internal.h"
+#include "iovec_util.h"
 #include "log_last_internal_error.h"
 #include "util.h"
 
+#include <folly/small_vector.h>
 #include <libcouchstore/couch_db.h>
 #include <phosphor/phosphor.h>
 #include <platform/compress.h>
 #include <sys/types.h>
+#include <algorithm>
 #include <cstdint>
+#include <span>
 
-static ssize_t write_entire_buffer(tree_file* file,
-                                   const void* buf,
-                                   size_t nbytes,
-                                   cs_off_t offset) {
-    /* calculate CRC for the piece written and trace it. */
-    if (file->options.tracing_enabled) {
-        TRACE_INSTANT2(
-                "couchstore_write",
-                "write_entire_buffer",
-                "offset",
-                offset,
-                "nbytes&CRC",
-                nbytes << 32 |
-                        get_checksum(reinterpret_cast<const uint8_t*>(buf),
-                                     nbytes,
-                                     CRC32C));
+namespace {
+/**
+ * Helper class to build the list of memory segments to write for a
+ * (sequence of) buffer(s) to be written contiguously starting at a given
+ * file offset, inserting the one byte block prefix (the DiskBlockType) at
+ * every block boundary. All segments are then written with as few
+ * pwritev() calls as possible instead of one pwrite() per segment.
+ *
+ * Note: The segments refer to the memory added (and the block prefix
+ * stored in the object), so all of it must stay valid until write()
+ * returns.
+ */
+class BlockWriter {
+public:
+    BlockWriter(DiskBlockType blockType, cs_off_t pos)
+        : prefix(uint8_t(blockType)), start(pos), end(pos) {
     }
-    const auto* src = reinterpret_cast<const char*>(buf);
-    auto left_to_write = static_cast<ssize_t>(nbytes);
-    while (left_to_write > 0) {
-        ssize_t written = file->ops->pwrite(
-                &file->lastError, file->handle, src, left_to_write, offset);
-        if (written < 0) {
-            return written;
+
+    BlockWriter(const BlockWriter&) = delete;
+    BlockWriter& operator=(const BlockWriter&) = delete;
+
+    /// Add data to be written as-is (no block prefix handling)
+    void addRaw(const void* buf, size_t nbytes) {
+        segments.push_back({const_cast<void*>(buf), nbytes});
+        end += nbytes;
+    }
+
+    /// Add data to be written, inserting block prefixes as needed
+    void add(const void* buf, size_t nbytes) {
+        const auto* src = static_cast<const char*>(buf);
+        while (nbytes > 0) {
+            if (end % COUCH_BLOCK_SIZE == 0) {
+                segments.push_back({&prefix, 1});
+                ++end;
+                continue;
+            }
+            const size_t chunk = std::min(
+                    nbytes,
+                    size_t(COUCH_BLOCK_SIZE - (end % COUCH_BLOCK_SIZE)));
+            segments.push_back({const_cast<char*>(src), chunk});
+            src += chunk;
+            nbytes -= chunk;
+            end += chunk;
         }
-        left_to_write -= written;
-        src += written;
-        offset += written;
     }
-    return static_cast<ssize_t>(nbytes);
-}
+
+    /**
+     * Write all of the added segments to the file
+     *
+     * @return the number of bytes written (including block prefixes), or
+     *         a negative couchstore_error_t
+     */
+    ssize_t write(tree_file* file) {
+        if (file->options.tracing_enabled) {
+            // calculate CRC for each piece written and trace it.
+            cs_off_t offset = start;
+            for (const auto& segment : segments) {
+                TRACE_INSTANT2(
+                        "couchstore_write",
+                        "write_entire_buffer",
+                        "offset",
+                        offset,
+                        "nbytes&CRC",
+                        segment.iov_len << 32 |
+                                get_checksum(reinterpret_cast<const uint8_t*>(
+                                                     segment.iov_base),
+                                             segment.iov_len,
+                                             CRC32C));
+                offset += segment.iov_len;
+            }
+        }
+
+        std::span<iovec> pending(segments.data(), segments.size());
+        cs_off_t offset = start;
+        while (!pending.empty()) {
+            const auto written =
+                    file->ops->pwritev(&file->lastError,
+                                       file->handle,
+                                       pending.data(),
+                                       gsl::narrow<int>(pending.size()),
+                                       offset);
+            if (written < 0) {
+                return written;
+            }
+            iovec_advance(pending, written);
+            offset += written;
+        }
+        return static_cast<ssize_t>(end - start);
+    }
+
+private:
+    /// The block prefix all block boundary segments refer to
+    uint8_t prefix;
+    /// File offset of the first segment
+    const cs_off_t start;
+    /// File offset after the last segment
+    cs_off_t end;
+    folly::small_vector<iovec, 8> segments;
+};
+} // namespace
 
 static ssize_t raw_write(const DiskBlockType diskBlockType,
                          tree_file* file,
                          const sized_buf* buf,
                          cs_off_t pos) {
-    cs_off_t write_pos = pos;
-    size_t buf_pos = 0;
-    ssize_t written;
-    size_t block_remain;
-
-    // break up the write buffer into blocks adding the block prefix as needed
-    while (buf_pos < buf->size) {
-        block_remain = COUCH_BLOCK_SIZE - (write_pos % COUCH_BLOCK_SIZE);
-        if (block_remain > (buf->size - buf_pos)) {
-            block_remain = buf->size - buf_pos;
-        }
-
-        if (write_pos % COUCH_BLOCK_SIZE == 0) {
-            written = write_entire_buffer(file, &diskBlockType, 1, write_pos);
-            if (written < 0) {
-                return written;
-            }
-            write_pos += written;
-            continue;
-        }
-        written = write_entire_buffer(file, buf->buf + buf_pos, block_remain, write_pos);
-        if (written < 0) {
-            return written;
-        }
-        buf_pos += written;
-        write_pos += written;
-    }
-
-    return (ssize_t)(write_pos - pos);
+    BlockWriter writer(diskBlockType, pos);
+    writer.add(buf->buf, buf->size);
+    return writer.write(file);
 }
 
 couchstore_error_t write_header(tree_file* file,
@@ -114,19 +161,17 @@ couchstore_error_t write_header(tree_file* file,
     memcpy(&headerbuf[1], &size, 4);
     memcpy(&headerbuf[5], &crc32, 4);
 
-    written = write_entire_buffer(file, &headerbuf, sizeof(headerbuf), write_pos);
+    // The header's block header starts with the block prefix, so it is
+    // written as-is
+    BlockWriter writer(blockType, write_pos);
+    writer.addRaw(headerbuf, sizeof(headerbuf));
+    writer.add(buf->buf, buf->size);
+    written = writer.write(file);
     if (written < 0) {
         if (file->options.tracing_enabled) {
             TRACE_INSTANT1(
                     "couchstore_write", "write_header", "written", write_pos);
         }
-        return (couchstore_error_t)written;
-    }
-    write_pos += written;
-
-    //Write actual header
-    written = raw_write(blockType, file, buf, write_pos);
-    if (written < 0) {
         return (couchstore_error_t)written;
     }
     write_pos += written;
@@ -208,15 +253,10 @@ couchstore_error_t db_write_buf(tree_file* file,
                        crc32);
     }
 
-    sized_buf sized_headerbuf = { headerbuf, 8 };
-    written = raw_write(DiskBlockType::Data, file, &sized_headerbuf, end_pos);
-    if (written < 0) {
-        return static_cast<couchstore_error_t>(written);
-    }
-    end_pos += written;
-
-    // Write actual buffer:
-    written = raw_write(DiskBlockType::Data, file, buf, end_pos);
+    BlockWriter writer(DiskBlockType::Data, end_pos);
+    writer.add(headerbuf, sizeof(headerbuf));
+    writer.add(buf->buf, buf->size);
+    written = writer.write(file);
     if (written < 0) {
         return static_cast<couchstore_error_t>(written);
     }
@@ -228,7 +268,7 @@ couchstore_error_t db_write_buf(tree_file* file,
 
     file->pos = end_pos;
     if (disk_size) {
-        *disk_size = sized_headerbuf.size + buf->size;
+        *disk_size = sizeof(headerbuf) + buf->size;
     }
 
     return COUCHSTORE_SUCCESS;

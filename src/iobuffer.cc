@@ -19,6 +19,7 @@
 #include "couchstore_config.h"
 #include "crc32.h"
 #include "internal.h"
+#include "iovec_util.h"
 
 #include <boost/intrusive/list.hpp>
 #include <phosphor/phosphor.h>
@@ -445,6 +446,18 @@ static size_t read_from_buffer(FileBuffer* buf,
     return buffer_nbyte;
 }
 
+/// Check if [start, end) overlaps the pending data in the write buffer
+static bool overlaps_write_buffer(const BufferedFileHandle& h,
+                                  cs_off_t start,
+                                  cs_off_t end) {
+    const auto& wb = *h.write_buffer;
+    if (wb.length == 0) {
+        return false;
+    }
+    return start < wb.offset + static_cast<cs_off_t>(wb.length) &&
+           wb.offset < end;
+}
+
 /**
  * Check if the write buffer must be flushed before reading
  * [offset, offset + nbyte) through the read buffers.
@@ -462,10 +475,6 @@ static size_t read_from_buffer(FileBuffer* buf,
 static bool read_needs_flush(const BufferedFileHandle& h,
                              size_t nbyte,
                              cs_off_t offset) {
-    const auto& wb = *h.write_buffer;
-    if (wb.length == 0) {
-        return false;
-    }
     const auto capacity = static_cast<cs_off_t>(h.params.read_buffer_capacity);
     if (capacity == 0) {
         return true;
@@ -475,9 +484,7 @@ static bool read_needs_flush(const BufferedFileHandle& h,
     if (window_end % capacity) {
         window_end += capacity - (window_end % capacity);
     }
-    const cs_off_t pending_start = wb.offset;
-    const cs_off_t pending_end = wb.offset + static_cast<cs_off_t>(wb.length);
-    return window_start < pending_end && pending_start < window_end;
+    return overlaps_write_buffer(h, window_start, window_end);
 }
 
 static couchstore_error_t load_buffer_from(couchstore_error_info_t* errinfo,
@@ -795,6 +802,170 @@ ssize_t BufferedFileOps::pwrite(couchstore_error_info_t* errinfo,
     }
 
     return nbyte_written;
+}
+
+ssize_t BufferedFileOps::preadv(couchstore_error_info_t* errinfo,
+                                couch_file_handle handle,
+                                const iovec* iov,
+                                int iovcnt,
+                                cs_off_t offset) {
+    auto* h = (BufferedFileHandle*)handle;
+    std::span<const iovec> segments(iov, iovcnt);
+    const size_t total = iovec_total_size(segments);
+
+    if (total <= h->params.read_buffer_capacity) {
+        // Small reads (btree nodes, chunk prefixes etc) are likely to be
+        // read again; serve them through the read buffers.
+        ssize_t done = 0;
+        for (const auto& segment : segments) {
+            if (segment.iov_len == 0) {
+                continue;
+            }
+            const auto nr = pread(errinfo,
+                                  handle,
+                                  segment.iov_base,
+                                  segment.iov_len,
+                                  offset + done);
+            if (nr < 0) {
+                return nr;
+            }
+            done += nr;
+            if (static_cast<size_t>(nr) < segment.iov_len) {
+                break; // EOF
+            }
+        }
+        return done;
+    }
+
+    // The read spans multiple read buffers. Read it directly into the
+    // destination instead of loading (and later copying from) one read
+    // buffer at a time, which would also evict the (more valuable)
+    // cached btree nodes from the read buffers.
+    // The data is read straight from the file (the read buffers aren't
+    // involved), so we only need to flush the write buffer if the requested
+    // range overlaps the data still sitting in it.
+    if (h->write_buffer &&
+        overlaps_write_buffer(*h, offset, offset + cs_off_t(total))) {
+        auto err = flush_buffer(errinfo, h->write_buffer.get());
+        if (err < 0) {
+            return err;
+        }
+    }
+    return h->raw_ops->preadv(errinfo, h->raw_ops_handle, iov, iovcnt, offset);
+}
+
+ssize_t BufferedFileOps::pwritev(couchstore_error_info_t* errinfo,
+                                 couch_file_handle handle,
+                                 const iovec* iov,
+                                 int iovcnt,
+                                 cs_off_t offset) {
+    auto* h = (BufferedFileHandle*)handle;
+    std::span<const iovec> segments(iov, iovcnt);
+    const size_t total = iovec_total_size(segments);
+    if (total == 0) {
+        return 0;
+    }
+
+    if (!h->write_buffer) {
+        allocate_write_buffer(handle);
+    }
+    FileBuffer* buffer = h->write_buffer.get();
+    const bool append = buffer->length == 0 ||
+                        offset == buffer->offset + cs_off_t(buffer->length);
+
+    if (!append || total <= buffer->capacity - buffer->length) {
+        // Either the data fits in the write buffer, or it isn't a simple
+        // append to it. Let pwrite() deal with each segment.
+        ssize_t done = 0;
+        for (const auto& segment : segments) {
+            size_t segment_done = 0;
+            while (segment_done < segment.iov_len) {
+                const auto nw =
+                        pwrite(errinfo,
+                               handle,
+                               static_cast<const char*>(segment.iov_base) +
+                                       segment_done,
+                               segment.iov_len - segment_done,
+                               offset + done);
+                if (nw < 0) {
+                    return nw;
+                }
+                if (nw == 0) {
+                    return done;
+                }
+                segment_done += nw;
+                done += nw;
+            }
+        }
+        return done;
+    }
+
+    // The data doesn't fit in the write buffer. Write the buffered data
+    // followed by the new data with a single gather write instead of
+    // flushing the buffer and then passing the segments through one by
+    // one.
+    if (h->read_buffer_mgr) {
+        h->read_buffer_mgr->invalidateRange(
+                offset, total, h->params.read_buffer_capacity);
+    }
+
+    const size_t buffered = buffer->dirty ? buffer->length : 0;
+    std::vector<iovec> pending_storage;
+    pending_storage.reserve(iovcnt + 1);
+    if (buffered) {
+        pending_storage.push_back({buffer->getRawPtr(), buffered});
+    }
+    pending_storage.insert(pending_storage.end(), iov, iov + iovcnt);
+    std::span<iovec> pending(pending_storage);
+
+    cs_off_t pos = buffered ? buffer->offset : offset;
+    if (buffer->tracing_enabled) {
+        TRACE_INSTANT2("couchstore_write",
+                       "pwritev",
+                       "offset",
+                       pos,
+                       "nbytes",
+                       buffered + total);
+    }
+
+    size_t written = 0;
+    ssize_t error = 0;
+    {
+        AccessModeGuard guard(*buffer, AccessMode::Read);
+        while (written < buffered + total) {
+            const auto nw =
+                    h->raw_ops->pwritev(errinfo,
+                                        h->raw_ops_handle,
+                                        pending.data(),
+                                        gsl::narrow<int>(pending.size()),
+                                        pos);
+            if (nw < 0) {
+                error = nw;
+                break;
+            }
+            iovec_advance(pending, nw);
+            pos += nw;
+            written += nw;
+        }
+    }
+
+    // Update the write buffer to reflect what got written
+    if (written >= buffered) {
+        buffer->length = 0;
+        buffer->dirty = 0;
+    } else if (written > 0) {
+        AccessModeGuard guard(*buffer, AccessMode::Full);
+        buffer->length -= written;
+        buffer->offset += written;
+        memmove(buffer->getRawPtr(),
+                buffer->getRawPtr() + written,
+                buffer->length);
+    }
+
+    if (error < 0) {
+        return error;
+    }
+    return static_cast<ssize_t>(total);
 }
 
 cs_off_t BufferedFileOps::goto_eof(couchstore_error_info_t* errinfo,

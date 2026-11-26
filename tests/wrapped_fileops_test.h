@@ -22,6 +22,7 @@
 #include "internal.h"
 
 #include <folly/portability/GMock.h>
+#include <array>
 #include <folly/portability/GTest.h>
 
 /**
@@ -379,6 +380,58 @@ TYPED_TEST_P(BufferedWrappedOpsTest, read_window_overlapping_pending_write) {
     EXPECT_EQ(appended, data);
 }
 
+/**
+ * Large reads (spanning more than one read buffer) bypass the read buffers
+ * and read straight from the file, so they only need to flush the write
+ * buffer if the requested range overlaps the pending data.
+ */
+TYPED_TEST_P(BufferedWrappedOpsTest, large_preadv_flushes_only_on_overlap) {
+    ASSERT_EQ(COUCHSTORE_SUCCESS,
+              this->ops.open(&this->errinfo,
+                             &this->handle,
+                             this->file_path.c_str(),
+                             FILE_FLAGS));
+    this->populate(20000);
+    ASSERT_EQ(COUCHSTORE_SUCCESS, this->ops.sync(&this->errinfo, this->handle));
+
+    const std::string appended(100, 'A');
+    ASSERT_EQ(ssize_t(appended.size()),
+              this->ops.pwrite(&this->errinfo,
+                               this->handle,
+                               appended.data(),
+                               appended.size(),
+                               20000));
+
+    // Ends right before the pending data; no flush
+    EXPECT_CALL(*this->mock_ops, pwrite(_, _, _, _, _)).Times(0);
+    std::string first(5000, '\0');
+    std::string second(5000, '\0');
+    std::array<iovec, 2> iov{{{first.data(), first.size()},
+                                 {second.data(), second.size()}}};
+    ASSERT_EQ(10000,
+              this->ops.preadv(&this->errinfo,
+                               this->handle,
+                               iov.data(),
+                               int(iov.size()),
+                               10000));
+    EXPECT_EQ(std::string(5000, 'H'), first);
+    EXPECT_EQ(std::string(5000, 'H'), second);
+    testing::Mock::VerifyAndClearExpectations(this->mock_ops);
+
+    // Includes the pending data; must flush and return it
+    EXPECT_CALL(*this->mock_ops, pwrite(_, _, _, _, _)).Times(1);
+    second.resize(5100);
+    iov[1] = {second.data(), second.size()};
+    ASSERT_EQ(10100,
+              this->ops.preadv(&this->errinfo,
+                               this->handle,
+                               iov.data(),
+                               int(iov.size()),
+                               10000));
+    EXPECT_EQ(std::string(5000, 'H'), first);
+    EXPECT_EQ(std::string(5000, 'H') + appended, second);
+}
+
 REGISTER_TYPED_TEST_SUITE_P(
     WrappedOpsTest,
     open, close, pread_single, sync, goto_eof,
@@ -392,4 +445,5 @@ REGISTER_TYPED_TEST_SUITE_P(BufferedWrappedOpsTest,
                             sync_bufferflush,
                             read_after_overwrite_coherency,
                             read_before_pending_write_no_flush,
-                            read_window_overlapping_pending_write);
+                            read_window_overlapping_pending_write,
+                            large_preadv_flushes_only_on_overlap);

@@ -1212,9 +1212,9 @@ TEST_F(CouchstoreInternalTest, corrupted_btree_node2)
  * `GetParam() + 1` call.
  *
  * For this example GetParam() will be the range of values from
- * 0 to 2 (i.e. {0, 1}). Therefore pwrite(..) will return
- * a COUCHSTORE_ERROR_WRITE on the 1st and 2nd calls in each
- * instance.
+ * 0 to 1 (i.e. {0}) as creating a new file only performs a single
+ * (vectored) write. Therefore pwrite(..) will return a
+ * COUCHSTORE_ERROR_WRITE on the 1st call.
  */
 typedef ParameterisedFileOpsErrorInjectionTest NewOpenWrite;
 TEST_P(NewOpenWrite, fail) {
@@ -1224,9 +1224,10 @@ TEST_P(NewOpenWrite, fail) {
     EXPECT_CALL(ops, pwrite(_, _, _, _, _)).WillOnce(Return(COUCHSTORE_ERROR_WRITE));
     EXPECT_EQ(COUCHSTORE_ERROR_WRITE, open_db(COUCHSTORE_OPEN_FLAG_CREATE));
 }
-INSTANTIATE_TEST_SUITE_P(Parameterised, NewOpenWrite,
-                        ::testing::Range(0, 2),
-                        ::testing::PrintToStringParamName());
+INSTANTIATE_TEST_SUITE_P(Parameterised,
+                         NewOpenWrite,
+                         ::testing::Range(0, 1),
+                         ::testing::PrintToStringParamName());
 
 TEST_F(FileOpsErrorInjectionTest, dbdropfile_fileclose_fail) {
     ASSERT_EQ(COUCHSTORE_SUCCESS, open_db(COUCHSTORE_OPEN_FLAG_CREATE));
@@ -1259,9 +1260,10 @@ TEST_P(SaveDocsWrite, fail) {
                                             documents.getDocInfos(), docCount, 0));
     }
 }
-INSTANTIATE_TEST_SUITE_P(Parameterised, SaveDocsWrite,
-                        ::testing::Range(0, 6),
-                        ::testing::PrintToStringParamName());
+INSTANTIATE_TEST_SUITE_P(Parameterised,
+                         SaveDocsWrite,
+                         ::testing::Range(0, 3),
+                         ::testing::PrintToStringParamName());
 
 typedef ParameterisedFileOpsErrorInjectionTest CommitSync;
 TEST_P(CommitSync, fail) {
@@ -1301,7 +1303,7 @@ TEST_P(CommitWrite, fail) {
 }
 INSTANTIATE_TEST_SUITE_P(Parameterised,
                          CommitWrite,
-                         ::testing::Range(0, 3),
+                         ::testing::Range(0, 2),
                          ::testing::PrintToStringParamName());
 
 typedef ParameterisedFileOpsErrorInjectionTest SaveDocWrite;
@@ -1318,9 +1320,10 @@ TEST_P(SaveDocWrite, fail) {
                                            documents.getDocInfo(0), 0));
     }
 }
-INSTANTIATE_TEST_SUITE_P(Parameterised, SaveDocWrite,
-                        ::testing::Range(0, 6),
-                        ::testing::PrintToStringParamName());
+INSTANTIATE_TEST_SUITE_P(Parameterised,
+                         SaveDocWrite,
+                         ::testing::Range(0, 3),
+                         ::testing::PrintToStringParamName());
 
 typedef ParameterisedFileOpsErrorInjectionTest DocInfoById;
 TEST_P(DocInfoById, fail) {
@@ -1547,9 +1550,10 @@ TEST_P(LocalDocFileWrite, fail) {
         EXPECT_EQ(COUCHSTORE_ERROR_WRITE, couchstore_save_local_document(db, &doc));
     }
 }
-INSTANTIATE_TEST_SUITE_P(Parameterised, LocalDocFileWrite,
-                        ::testing::Range(0, 2),
-                        ::testing::PrintToStringParamName());
+INSTANTIATE_TEST_SUITE_P(Parameterised,
+                         LocalDocFileWrite,
+                         ::testing::Range(0, 1),
+                         ::testing::PrintToStringParamName());
 
 typedef ParameterisedFileOpsErrorInjectionTest LocalDocFileRead;
 TEST_P(LocalDocFileRead, fail) {
@@ -1652,7 +1656,7 @@ TEST_P(CompactTargetWrite, fail) {
 }
 INSTANTIATE_TEST_SUITE_P(Parameterised,
                          CompactTargetWrite,
-                         ::testing::Range(0, 13),
+                         ::testing::Range(0, 10),
                          ::testing::PrintToStringParamName());
 
 enum class BaseStream { File, FileOps };
@@ -2246,4 +2250,348 @@ TEST(Crc32Test, MatchesReferenceImplementation) {
                     << "offset: " << offset << " len: " << len;
         }
     }
+}
+
+/**
+ * In-memory FileOpsInterface which only implements the mandatory
+ * methods (so that the default implementation of preadv/pwritev in
+ * FileOpsInterface is used), and limits each read and write to
+ * max_io bytes to exercise the handling of short reads and writes.
+ */
+class MemoryFileOps : public FileOpsInterface {
+public:
+    couch_file_handle constructor(couchstore_error_info_t*) override {
+        return reinterpret_cast<couch_file_handle>(this);
+    }
+    couchstore_error_t open(couchstore_error_info_t*,
+                            couch_file_handle*,
+                            const char*,
+                            int) override {
+        return COUCHSTORE_SUCCESS;
+    }
+    couchstore_error_t close(couchstore_error_info_t*,
+                             couch_file_handle) override {
+        return COUCHSTORE_SUCCESS;
+    }
+    ssize_t pread(couchstore_error_info_t*,
+                  couch_file_handle,
+                  void* buf,
+                  size_t nbytes,
+                  cs_off_t offset) override {
+        ++reads;
+        if (size_t(offset) >= data.size()) {
+            return 0;
+        }
+        const auto n = std::min({nbytes, max_io, data.size() - size_t(offset)});
+        std::memcpy(buf, data.data() + offset, n);
+        return ssize_t(n);
+    }
+    ssize_t pwrite(couchstore_error_info_t*,
+                   couch_file_handle,
+                   const void* buf,
+                   size_t nbytes,
+                   cs_off_t offset) override {
+        ++writes;
+        const auto n = std::min(nbytes, max_io);
+        if (data.size() < size_t(offset) + n) {
+            data.resize(offset + n);
+        }
+        std::memcpy(data.data() + offset, buf, n);
+        return ssize_t(n);
+    }
+    cs_off_t goto_eof(couchstore_error_info_t*, couch_file_handle) override {
+        return cs_off_t(data.size());
+    }
+    couchstore_error_t sync(couchstore_error_info_t*,
+                            couch_file_handle) override {
+        return COUCHSTORE_SUCCESS;
+    }
+    couchstore_error_t advise(couchstore_error_info_t*,
+                              couch_file_handle,
+                              cs_off_t,
+                              cs_off_t,
+                              couchstore_file_advice_t) override {
+        return COUCHSTORE_SUCCESS;
+    }
+    void destructor(couch_file_handle) override {
+    }
+
+    std::string data;
+    size_t max_io = 1000;
+    size_t reads = 0;
+    size_t writes = 0;
+};
+
+static std::string generateRandomData(size_t size) {
+    std::minstd_rand rng{static_cast<uint32_t>(size)};
+    std::string ret(size, '\0');
+    for (auto& c : ret) {
+        c = char(rng());
+    }
+    return ret;
+}
+
+/// Verify the default implementation of FileOpsInterface::pwritev and
+/// FileOpsInterface::preadv (built on top of pwrite and pread)
+TEST(FileOpsInterfaceTest, DefaultVectoredIo) {
+    MemoryFileOps ops;
+    ops.max_io = 100000;
+    couchstore_error_info_t errinfo{};
+    auto* handle = ops.constructor(&errinfo);
+    const auto payload = generateRandomData(300000);
+    const cs_off_t offset = 10;
+
+    // Write the payload as a number of segments (including an empty one)
+    // spanning multiple bounce buffers and requiring multiple pwrite calls
+    std::vector<iovec> segments;
+    const std::vector<size_t> sizes = {1, 0, 4095, 200000, 3, 95901};
+    size_t pos = 0;
+    for (auto size : sizes) {
+        segments.push_back({const_cast<char*>(payload.data()) + pos, size});
+        pos += size;
+    }
+    ASSERT_EQ(payload.size(), pos);
+    ASSERT_EQ(ssize_t(payload.size()),
+              ops.pwritev(&errinfo,
+                          handle,
+                          segments.data(),
+                          int(segments.size()),
+                          offset));
+    ASSERT_EQ(offset + payload.size(), ops.data.size());
+    EXPECT_EQ(payload, ops.data.substr(offset));
+    // Copied through a 128k bounce buffer (131072 + 131072 + 37856 bytes),
+    // and each pwrite is limited to 100000 bytes
+    EXPECT_EQ(5, ops.writes);
+
+    // Read it back with different segmentation, asking for more than is
+    // available to verify that we get a short read at EOF
+    std::string first(150000, '\0');
+    std::string second(150005, '\0');
+    std::vector<iovec> readSegments = {{first.data(), first.size()},
+                                          {nullptr, 0},
+                                          {second.data(), second.size()}};
+    ASSERT_EQ(ssize_t(payload.size()),
+              ops.preadv(&errinfo,
+                         handle,
+                         readSegments.data(),
+                         int(readSegments.size()),
+                         offset));
+    EXPECT_EQ(payload, first + second.substr(0, 150000));
+}
+
+/**
+ * FileOpsInterface forwarding to the default (OS) file ops, counting the
+ * number of I/O calls performed (i.e. the number of system calls).
+ */
+class CountingFileOps : public FileOpsInterface {
+public:
+    couch_file_handle constructor(couchstore_error_info_t* errinfo) override {
+        return ops.constructor(errinfo);
+    }
+    couchstore_error_t open(couchstore_error_info_t* errinfo,
+                            couch_file_handle* handle,
+                            const char* path,
+                            int oflag) override {
+        return ops.open(errinfo, handle, path, oflag);
+    }
+    couchstore_error_t close(couchstore_error_info_t* errinfo,
+                             couch_file_handle handle) override {
+        return ops.close(errinfo, handle);
+    }
+    ssize_t pread(couchstore_error_info_t* errinfo,
+                  couch_file_handle handle,
+                  void* buf,
+                  size_t nbytes,
+                  cs_off_t offset) override {
+        ++reads;
+        return ops.pread(errinfo, handle, buf, nbytes, offset);
+    }
+    ssize_t pwrite(couchstore_error_info_t* errinfo,
+                   couch_file_handle handle,
+                   const void* buf,
+                   size_t nbytes,
+                   cs_off_t offset) override {
+        ++writes;
+        return ops.pwrite(errinfo, handle, buf, nbytes, offset);
+    }
+    ssize_t preadv(couchstore_error_info_t* errinfo,
+                   couch_file_handle handle,
+                   const iovec* iov,
+                   int iovcnt,
+                   cs_off_t offset) override {
+        ++reads;
+        return ops.preadv(errinfo, handle, iov, iovcnt, offset);
+    }
+    ssize_t pwritev(couchstore_error_info_t* errinfo,
+                    couch_file_handle handle,
+                    const iovec* iov,
+                    int iovcnt,
+                    cs_off_t offset) override {
+        ++writes;
+        return ops.pwritev(errinfo, handle, iov, iovcnt, offset);
+    }
+    cs_off_t goto_eof(couchstore_error_info_t* errinfo,
+                      couch_file_handle handle) override {
+        return ops.goto_eof(errinfo, handle);
+    }
+    couchstore_error_t sync(couchstore_error_info_t* errinfo,
+                            couch_file_handle handle) override {
+        return ops.sync(errinfo, handle);
+    }
+    couchstore_error_t advise(couchstore_error_info_t* errinfo,
+                              couch_file_handle handle,
+                              cs_off_t offset,
+                              cs_off_t len,
+                              couchstore_file_advice_t advice) override {
+        return ops.advise(errinfo, handle, offset, len, advice);
+    }
+    void destructor(couch_file_handle handle) override {
+        ops.destructor(handle);
+    }
+
+    void reset() {
+        reads = 0;
+        writes = 0;
+    }
+
+    FileOpsInterface& ops = *couchstore_get_default_file_ops();
+    size_t reads = 0;
+    size_t writes = 0;
+};
+
+/**
+ * Verify that documents of various sizes (around the block size, and
+ * large enough to need more than IOV_MAX segments) survive a round trip
+ * through the vectored write and read paths both with and without
+ * buffered IO, and that the number of I/O calls doesn't grow with the
+ * number of blocks the document spans.
+ */
+class VectoredIoTest
+    : public CouchstoreBaseTest,
+      public ::testing::WithParamInterface<std::tuple<bool, size_t>> {
+protected:
+    // Use a file name of our own, as other test programs (run in
+    // parallel by ctest in the same directory) use testfile.couch
+    VectoredIoTest() : CouchstoreBaseTest("testfile_vectored_io.couch") {
+    }
+
+    ~VectoredIoTest() override {
+        // Close the db here instead of in the parent so that ops isn't
+        // destructed when we try to close the db.
+        clean_up();
+    }
+
+    bool isBuffered() const {
+        return std::get<0>(GetParam());
+    }
+    size_t getDocSize() const {
+        return std::get<1>(GetParam());
+    }
+    couchstore_error_t open_db(couchstore_open_flags flags) {
+        if (!isBuffered()) {
+            flags |= COUCHSTORE_OPEN_FLAG_UNBUFFERED;
+        }
+        return couchstore_open_db_ex(filePath.c_str(), flags, {}, &ops, &db);
+    }
+
+    CountingFileOps ops;
+};
+
+TEST_P(VectoredIoTest, DocumentRoundTrip) {
+    // Store a small document followed by the large one so that the large
+    // write follows data sitting in the write buffer (when buffered)
+    Documents documents(2);
+    documents.setDoc(0, "small", "small document");
+    const auto value = generateRandomData(getDocSize());
+    documents.setDoc(1, "large", value);
+
+    ASSERT_EQ(COUCHSTORE_SUCCESS, open_db(COUCHSTORE_OPEN_FLAG_CREATE));
+    ops.reset();
+    ASSERT_EQ(COUCHSTORE_SUCCESS,
+              couchstore_save_documents(
+                      db, documents.getDocs(), documents.getDocInfos(), 2, 0));
+    ASSERT_EQ(COUCHSTORE_SUCCESS, couchstore_commit(db));
+    const auto writes = ops.writes;
+    ASSERT_EQ(COUCHSTORE_SUCCESS, couchstore_close_file(db));
+    ASSERT_EQ(COUCHSTORE_SUCCESS, couchstore_free_db(db));
+    db = nullptr;
+
+    ASSERT_EQ(COUCHSTORE_SUCCESS, open_db(COUCHSTORE_OPEN_FLAG_RDONLY));
+    ops.reset();
+    Doc* doc = nullptr;
+    ASSERT_EQ(COUCHSTORE_SUCCESS,
+              couchstore_open_document(db, "large", 5, &doc, 0));
+    ASSERT_NE(nullptr, doc);
+    EXPECT_EQ(value, std::string_view(doc->data.buf, doc->data.size));
+    couchstore_free_document(doc);
+    const auto reads = ops.reads;
+
+    // A 5MB document spans 1280 blocks; before the use of vectored I/O
+    // that required (at least) one read and write per block.
+    EXPECT_LE(writes, 16) << "Too many write calls";
+    EXPECT_LE(reads, 16) << "Too many read calls";
+}
+
+INSTANTIATE_TEST_SUITE_P(
+        Parameterised,
+        VectoredIoTest,
+        ::testing::Combine(::testing::Bool(),
+                           ::testing::Values(0,
+                                             1,
+                                             COUCH_BLOCK_SIZE - 1,
+                                             COUCH_BLOCK_SIZE,
+                                             COUCH_BLOCK_SIZE + 1,
+                                             100000,
+                                             5 * 1024 * 1024)),
+        [](const auto& info) {
+            return fmt::format(
+                    "{}_{}",
+                    std::get<0>(info.param) ? "buffered" : "unbuffered",
+                    std::get<1>(info.param));
+        });
+
+/**
+ * The block prefixes inside a data chunk aren't covered by the chunk's
+ * CRC; verify that a corrupt block prefix is detected when reading the
+ * chunk.
+ */
+TEST_F(CouchstoreInternalTest, CorruptBlockPrefixInDocument) {
+    ASSERT_EQ(COUCHSTORE_SUCCESS, open_db(COUCHSTORE_OPEN_FLAG_CREATE));
+    Documents documents(1);
+    documents.setDoc(0, "key", generateRandomData(3 * COUCH_BLOCK_SIZE));
+    ASSERT_EQ(COUCHSTORE_SUCCESS,
+              couchstore_save_document(
+                      db, documents.getDoc(0), documents.getDocInfo(0), 0));
+    ASSERT_EQ(COUCHSTORE_SUCCESS, couchstore_commit(db));
+
+    DocInfo* info = nullptr;
+    ASSERT_EQ(COUCHSTORE_SUCCESS,
+              couchstore_docinfo_by_id(db, "key", 3, &info));
+    Doc* doc = nullptr;
+    ASSERT_EQ(COUCHSTORE_SUCCESS,
+              couchstore_open_doc_with_docinfo(db, info, &doc, 0));
+    couchstore_free_document(doc);
+    doc = nullptr;
+
+    // Overwrite the first block prefix within the document (a Data block
+    // prefix) with Header
+    const auto prefix_pos = cs_off_t(info->bp) -
+                            (cs_off_t(info->bp) % COUCH_BLOCK_SIZE) +
+                            COUCH_BLOCK_SIZE;
+    const auto block_type = uint8_t(DiskBlockType::Header);
+    couchstore_error_info_t errinfo;
+    ASSERT_EQ(1,
+              db->file.ops->pwrite(
+                      &errinfo, db->file.handle, &block_type, 1, prefix_pos));
+
+    EXPECT_EQ(COUCHSTORE_ERROR_CORRUPT,
+              couchstore_open_doc_with_docinfo(db, info, &doc, 0));
+    EXPECT_EQ(nullptr, doc);
+    // The position reported is the start of the chunk's body (following
+    // the 8 byte length and CRC)
+    EXPECT_THAT(cb::couchstore::getLastInternalError(),
+                StartsWith("'Couchstore::read_skipping_prefixes() Invalid "
+                           "block prefix:1 expected:0 pos:" +
+                           std::to_string(info->bp + 8) + " "));
+    couchstore_free_docinfo(info);
 }

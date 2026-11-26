@@ -67,6 +67,7 @@ ADD_LIBRARY(couchstore_objs OBJECT
         src/crc32.cc
         src/db_compact.cc
         src/file_merger.cc
+        src/file_ops.cc
         src/file_sorter.cc
         src/iobuffer.cc
         src/node_types.cc
@@ -405,6 +406,7 @@ TARGET_LINK_LIBRARIES(couchstore_internal_gtest
 #
 # Example usage can be found in tests/wrapped_fileops_test.cc
 ADD_LIBRARY(couchstore_wrapped_fileops_test_framework OBJECT
+            src/file_ops.cc
             tests/test_fileops.cc
             ${COUCHSTORE_FILE_OPS})
 SET_TARGET_PROPERTIES(couchstore_wrapped_fileops_test_framework PROPERTIES
