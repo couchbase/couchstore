@@ -15,10 +15,6 @@
  */
 #pragma once
 
-#ifndef COUCHSTORE_COUCH_DB_H
-#error "You should include <libcouchstore/couch_db.h> instead"
-#endif
-
 /** Error values returned by CouchStore API calls. */
 enum couchstore_error_t {
     COUCHSTORE_SUCCESS = 0,

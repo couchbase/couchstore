@@ -20,6 +20,7 @@
 #include <cstdint>
 
 #include "couch_common.h"
+#include "error.h"
 
 /**
  * Abstract file handle. Implementations can use it for anything
