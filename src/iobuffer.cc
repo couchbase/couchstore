@@ -467,7 +467,12 @@ static couchstore_error_t load_buffer_from(couchstore_error_info_t* errinfo,
     do {
         ssize_t bytes_read;
         {
-            AccessModeGuard guard(*buf, AccessMode::Write);
+            // Use Full (not Write) as the buffer is passed to the kernel.
+            // Most MMUs can't express write-only pages so PROT_WRITE
+            // implies PROT_READ on real hardware, but emulators such as
+            // qemu-user enforce it literally and fail pread() with EFAULT
+            // as they require the buffer to be readable and writable.
+            AccessModeGuard guard(*buf, AccessMode::Full);
             bytes_read =
                     buf->owner.raw_ops->pread(errinfo,
                                               buf->owner.raw_ops_handle,
