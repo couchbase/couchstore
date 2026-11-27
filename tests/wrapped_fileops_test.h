@@ -282,6 +282,103 @@ TYPED_TEST_P(BufferedWrappedOpsTest, read_after_overwrite_coherency) {
                                   "the overwritten data";
 }
 
+/**
+ * Reading data which doesn't overlap the (read buffer windows covering
+ * the) pending data in the write buffer shouldn't flush the write buffer,
+ * but reading the pending data must flush it and return the new data.
+ */
+TYPED_TEST_P(BufferedWrappedOpsTest, read_before_pending_write_no_flush) {
+    ASSERT_EQ(COUCHSTORE_SUCCESS,
+              this->ops.open(&this->errinfo,
+                             &this->handle,
+                             this->file_path.c_str(),
+                             FILE_FLAGS));
+    // Three read buffer windows worth of data on disk
+    this->populate(3 * 4096);
+    ASSERT_EQ(COUCHSTORE_SUCCESS, this->ops.sync(&this->errinfo, this->handle));
+
+    // Append to the file (sits in the write buffer)
+    const std::string appended(100, 'A');
+    ASSERT_EQ(ssize_t(appended.size()),
+              this->ops.pwrite(&this->errinfo,
+                               this->handle,
+                               appended.data(),
+                               appended.size(),
+                               3 * 4096));
+
+    // Reading the existing data shouldn't flush the write buffer
+    EXPECT_CALL(*this->mock_ops, pwrite(_, _, _, _, _)).Times(0);
+    std::string data(100, '\0');
+    ASSERT_EQ(
+            100,
+            this->ops.pread(
+                    &this->errinfo, this->handle, data.data(), data.size(), 0));
+    EXPECT_EQ(std::string(100, 'H'), data);
+    ASSERT_EQ(100,
+              this->ops.pread(&this->errinfo,
+                              this->handle,
+                              data.data(),
+                              data.size(),
+                              (3 * 4096) - data.size()));
+    EXPECT_EQ(std::string(100, 'H'), data);
+    testing::Mock::VerifyAndClearExpectations(this->mock_ops);
+
+    // But reading the appended data must flush it
+    EXPECT_CALL(*this->mock_ops, pwrite(_, _, _, _, _)).Times(1);
+    ASSERT_EQ(100,
+              this->ops.pread(&this->errinfo,
+                              this->handle,
+                              data.data(),
+                              data.size(),
+                              3 * 4096));
+    EXPECT_EQ(appended, data);
+}
+
+/**
+ * The read buffers load whole (4k) windows of the file, so reading
+ * existing data located in the same window as the pending data in the
+ * write buffer must flush the write buffer first (or the read buffer
+ * would cache the window without the pending data).
+ */
+TYPED_TEST_P(BufferedWrappedOpsTest, read_window_overlapping_pending_write) {
+    ASSERT_EQ(COUCHSTORE_SUCCESS,
+              this->ops.open(&this->errinfo,
+                             &this->handle,
+                             this->file_path.c_str(),
+                             FILE_FLAGS));
+    this->populate(5000);
+    ASSERT_EQ(COUCHSTORE_SUCCESS, this->ops.sync(&this->errinfo, this->handle));
+
+    const std::string appended(100, 'A');
+    ASSERT_EQ(ssize_t(appended.size()),
+              this->ops.pwrite(&this->errinfo,
+                               this->handle,
+                               appended.data(),
+                               appended.size(),
+                               5000));
+
+    // Existing data, but in the same window as the appended data
+    EXPECT_CALL(*this->mock_ops, pwrite(_, _, _, _, _)).Times(1);
+    std::string data(100, '\0');
+    ASSERT_EQ(100,
+              this->ops.pread(&this->errinfo,
+                              this->handle,
+                              data.data(),
+                              data.size(),
+                              4096));
+    EXPECT_EQ(std::string(100, 'H'), data);
+    testing::Mock::VerifyAndClearExpectations(this->mock_ops);
+
+    // The appended data must be visible (served from the read buffer)
+    ASSERT_EQ(100,
+              this->ops.pread(&this->errinfo,
+                              this->handle,
+                              data.data(),
+                              data.size(),
+                              5000));
+    EXPECT_EQ(appended, data);
+}
+
 REGISTER_TYPED_TEST_SUITE_P(
     WrappedOpsTest,
     open, close, pread_single, sync, goto_eof,
@@ -291,6 +388,8 @@ REGISTER_TYPED_TEST_SUITE_P(
     UnbufferedWrappedOpsTest,
     pread_double_cacheable, pwrite_cacheable);
 
-REGISTER_TYPED_TEST_SUITE_P(
-    BufferedWrappedOpsTest,
-    sync_bufferflush, read_after_overwrite_coherency);
+REGISTER_TYPED_TEST_SUITE_P(BufferedWrappedOpsTest,
+                            sync_bufferflush,
+                            read_after_overwrite_coherency,
+                            read_before_pending_write_no_flush,
+                            read_window_overlapping_pending_write);

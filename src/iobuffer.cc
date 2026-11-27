@@ -445,6 +445,41 @@ static size_t read_from_buffer(FileBuffer* buf,
     return buffer_nbyte;
 }
 
+/**
+ * Check if the write buffer must be flushed before reading
+ * [offset, offset + nbyte) through the read buffers.
+ *
+ * The read buffers are loaded from the file one aligned window of
+ * read_buffer_capacity bytes at a time, so the pending data in the write
+ * buffer must be flushed if any of the windows covering the requested range
+ * overlap it (otherwise the read buffer would cache the file without the
+ * pending data). As the file is append-only the pending data is normally at
+ * the end of the file, and reads of the existing data (for instance the
+ * btree nodes read while updating the btree) don't overlap it. Not flushing
+ * for those allows the writes to accumulate in the write buffer and be
+ * written with fewer (and larger) write calls.
+ */
+static bool read_needs_flush(const BufferedFileHandle& h,
+                             size_t nbyte,
+                             cs_off_t offset) {
+    const auto& wb = *h.write_buffer;
+    if (wb.length == 0) {
+        return false;
+    }
+    const auto capacity = static_cast<cs_off_t>(h.params.read_buffer_capacity);
+    if (capacity == 0) {
+        return true;
+    }
+    const cs_off_t window_start = offset - (offset % capacity);
+    cs_off_t window_end = offset + static_cast<cs_off_t>(nbyte);
+    if (window_end % capacity) {
+        window_end += capacity - (window_end % capacity);
+    }
+    const cs_off_t pending_start = wb.offset;
+    const cs_off_t pending_end = wb.offset + static_cast<cs_off_t>(wb.length);
+    return window_start < pending_end && pending_start < window_end;
+}
+
 static couchstore_error_t load_buffer_from(couchstore_error_info_t* errinfo,
                                            FileBuffer* buf,
                                            cs_off_t offset,
@@ -652,8 +687,9 @@ ssize_t BufferedFileOps::pread(couchstore_error_info_t* errinfo,
 #endif
     auto* h = (BufferedFileHandle*)handle;
 
-    // Flush the write buffer before trying to read anything:
-    if (h->write_buffer) {
+    // Flush the write buffer if the read could see data which is still
+    // sitting in it:
+    if (h->write_buffer && read_needs_flush(*h, nbyte, offset)) {
         auto err = flush_buffer(errinfo, h->write_buffer.get());
         if (err < 0) {
             return err;
