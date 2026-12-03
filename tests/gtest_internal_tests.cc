@@ -31,6 +31,8 @@
 #include <platform/dirutils.h>
 
 #include <fmt/format.h>
+#include <filesystem>
+#include <fstream>
 #include <queue>
 #include <random>
 #include <string_view>
@@ -1004,6 +1006,305 @@ TEST_P(CouchstoreMetadataTest, Metadata) {
                                     couchstore_get_default_file_ops(),
                                     &db));
     ASSERT_EQ(keyId, cb::couchstore::getEncryptionKeyId(*db));
+}
+
+/**
+ * Tests for the encrypted data chunk format: reading and upgrading
+ * version 14 files in place, and properties of version 15 chunks.
+ *
+ * Each test starts with filePath holding a copy of
+ * tests/data/v14_encrypted.couch, which was written by a version 14 only build of
+ * couchstore (before version 15 was introduced), using metadata version 0
+ * and the key in encryptionKeyCB. It contains doc0..doc19 with values
+ * "value of <id>", committed in two batches (doc0..doc9, then doc10..doc19).
+ */
+class CouchstoreEncryptedFormatTest : public CouchstoreInternalTest {
+protected:
+    static constexpr int fixtureDocs = 20;
+
+    void SetUp() override {
+        CouchstoreInternalTest::SetUp();
+        std::filesystem::copy_file(
+                COUCHSTORE_TEST_DATA_DIR "/v14_encrypted.couch",
+                filePath,
+                std::filesystem::copy_options::overwrite_existing);
+    }
+
+    couchstore_error_t open(couchstore_open_flags flags) {
+        return couchstore_open_db_ex(filePath.c_str(),
+                                     flags,
+                                     encryptionKeyCB,
+                                     couchstore_get_default_file_ops(),
+                                     &db);
+    }
+
+    void close() {
+        ASSERT_EQ(COUCHSTORE_SUCCESS, couchstore_close_file(db));
+        ASSERT_EQ(COUCHSTORE_SUCCESS, couchstore_free_db(db));
+        db = nullptr;
+    }
+
+    void save(const std::string& id, bool commit = true) {
+        Documents documents(1);
+        documents.setDoc(0, id, "value of " + id);
+        ASSERT_EQ(COUCHSTORE_SUCCESS,
+                  couchstore_save_documents(db,
+                                            documents.getDocs(),
+                                            documents.getDocInfos(),
+                                            1,
+                                            0));
+        if (commit) {
+            ASSERT_EQ(COUCHSTORE_SUCCESS, couchstore_commit(db));
+        }
+    }
+
+    couchstore_error_t read(const std::string& id) {
+        Doc* doc = nullptr;
+        auto err = couchstore_open_document(
+                db, id.data(), id.size(), &doc, DECOMPRESS_DOC_BODIES);
+        if (err == COUCHSTORE_SUCCESS) {
+            EXPECT_EQ("value of " + id,
+                      std::string_view(doc->data.buf, doc->data.size));
+            couchstore_free_document(doc);
+        }
+        return err;
+    }
+
+    void readFixtureDocs() {
+        for (int ii = 0; ii < fixtureDocs; ++ii) {
+            EXPECT_EQ(COUCHSTORE_SUCCESS, read("doc" + std::to_string(ii)));
+        }
+    }
+
+    std::function<cb::crypto::SharedKeyDerivationKey(std::string_view)>
+            encryptionKeyCB = [](std::string_view) {
+                return std::make_shared<cb::crypto::KeyDerivationKey>(
+                        "MyKeyId",
+                        cb::crypto::Cipher::AES_256_GCM,
+                        std::string(32, 'k'),
+                        cb::crypto::KeyDerivationMethod::NoDerivation);
+            };
+
+    /**
+     * MB-75428: file-based rebalance copies a vBucket file to another node,
+     * after which both copies are appended to. The first chunk each copy
+     * writes after the copy starts at the same offset. Check, without using
+     * the key, that the two chunks are not encrypted with the same
+     * keystream: XOR the ciphertexts at that offset and compare with the
+     * XOR of the plaintexts.
+     *
+     * filePath must hold a closed, committed file.
+     */
+    void checkCopiesDoNotShareKeystream() {
+        const auto pos = std::filesystem::file_size(filePath);
+        const auto copyPath = filePath + ".copy";
+        std::filesystem::copy_file(
+                filePath,
+                copyPath,
+                std::filesystem::copy_options::overwrite_existing);
+
+        // Each copy appends a different uncompressed body: 16 x 'a' vs
+        // 16 x 'b'
+        constexpr size_t bodySize = 16;
+        std::string keystreamXor(bodySize, '\0');
+        for (const auto& [path, fill] :
+             {std::pair{filePath, 'a'}, std::pair{copyPath, 'b'}}) {
+            Db* handle = nullptr;
+            ASSERT_EQ(COUCHSTORE_SUCCESS,
+                      couchstore_open_db_ex(path.c_str(),
+                                            0,
+                                            encryptionKeyCB,
+                                            couchstore_get_default_file_ops(),
+                                            &handle));
+            Documents documents(1);
+            documents.setDoc(0, "doc", std::string(bodySize, fill));
+            ASSERT_EQ(COUCHSTORE_SUCCESS,
+                      couchstore_save_document(handle,
+                                               documents.getDoc(0),
+                                               documents.getDocInfo(0),
+                                               0));
+            ASSERT_EQ(COUCHSTORE_SUCCESS, couchstore_commit(handle));
+            ASSERT_EQ(COUCHSTORE_SUCCESS, couchstore_close_file(handle));
+            ASSERT_EQ(COUCHSTORE_SUCCESS, couchstore_free_db(handle));
+
+            // The body is the first chunk written after the copy, at pos:
+            // 32-bit length followed by the ciphertext (for version 15
+            // chunks the MAC and nonce follow the ciphertext, for version
+            // 14 chunks the MAC does).
+            const auto ciphertextPos = pos + sizeof(uint32_t);
+            // Couchstore inserts a marker byte at every block boundary, so
+            // the bytes read must not cross one
+            ASSERT_LE(ciphertextPos % COUCH_BLOCK_SIZE + bodySize,
+                      COUCH_BLOCK_SIZE)
+                    << "body at " << pos << " crosses a block boundary";
+            std::ifstream file(path, std::ios::binary);
+            file.seekg(ciphertextPos);
+            std::string ciphertext(bodySize, '\0');
+            file.read(ciphertext.data(), ciphertext.size());
+            ASSERT_TRUE(file.good()) << path;
+            for (size_t ii = 0; ii < ciphertext.size(); ++ii) {
+                keystreamXor[ii] ^= ciphertext[ii];
+            }
+        }
+        EXPECT_NE(std::string(bodySize, 'a' ^ 'b'), keystreamXor)
+                << "ciphertext XOR at offset " << pos
+                << " equals plaintext XOR: same key and nonce";
+        std::filesystem::remove(copyPath);
+    }
+};
+
+TEST_F(CouchstoreEncryptedFormatTest, ReadV14File) {
+    ASSERT_EQ(COUCHSTORE_SUCCESS, open(COUCHSTORE_OPEN_FLAG_RDONLY));
+    EXPECT_EQ(COUCH_DISK_VERSION_14, db->header.disk_version);
+    EXPECT_TRUE(db->file.cipher_read_legacy);
+    readFixtureDocs();
+}
+
+TEST_F(CouchstoreEncryptedFormatTest, StaysV14UntilCommit) {
+    // Writing without committing leaves the file at version 14
+    ASSERT_EQ(COUCHSTORE_SUCCESS, open(0));
+    EXPECT_EQ(COUCH_DISK_VERSION_14, db->header.disk_version);
+    save("uncommitted", false);
+    close();
+
+    ASSERT_EQ(COUCHSTORE_SUCCESS, open(COUCHSTORE_OPEN_FLAG_RDONLY));
+    EXPECT_EQ(COUCH_DISK_VERSION_14, db->header.disk_version);
+    readFixtureDocs();
+    EXPECT_EQ(COUCHSTORE_ERROR_DOC_NOT_FOUND, read("uncommitted"));
+}
+
+TEST_F(CouchstoreEncryptedFormatTest, UpgradeV14ToV15MidFile) {
+    ASSERT_EQ(COUCHSTORE_SUCCESS, open(0));
+    readFixtureDocs();
+    save("v15");
+    EXPECT_EQ(COUCH_DISK_VERSION_15, db->header.disk_version);
+    close();
+
+    ASSERT_EQ(COUCHSTORE_SUCCESS, open(COUCHSTORE_OPEN_FLAG_RDONLY));
+    EXPECT_EQ(COUCH_DISK_VERSION_15, db->header.disk_version);
+    EXPECT_TRUE(db->file.cipher_read_legacy);
+    readFixtureDocs();
+    EXPECT_EQ(COUCHSTORE_SUCCESS, read("v15"));
+
+    // Verify that the documents really are in different chunk formats:
+    // with legacy reads disabled only the version 15 chunk can be read.
+    db->file.cipher_read_legacy = false;
+    EXPECT_EQ(COUCHSTORE_SUCCESS, read("v15"));
+    EXPECT_EQ(COUCHSTORE_ERROR_CORRUPT, read("doc0"));
+}
+
+TEST_F(CouchstoreEncryptedFormatTest, RewindAfterUpgradeKeepsV15) {
+    ASSERT_EQ(COUCHSTORE_SUCCESS, open(0));
+    save("v15");
+    // Rewinding loads the last version 14 header
+    ASSERT_EQ(COUCHSTORE_SUCCESS, couchstore_rewind_db_header(db));
+    EXPECT_EQ(COUCH_DISK_VERSION_14, db->header.disk_version);
+    // Data written after the rewind is still version 15, so the header
+    // written must be version 15
+    save("v15_after_rewind");
+    EXPECT_EQ(COUCH_DISK_VERSION_15, db->header.disk_version);
+    close();
+
+    ASSERT_EQ(COUCHSTORE_SUCCESS, open(COUCHSTORE_OPEN_FLAG_RDONLY));
+    EXPECT_EQ(COUCH_DISK_VERSION_15, db->header.disk_version);
+    readFixtureDocs();
+    EXPECT_EQ(COUCHSTORE_SUCCESS, read("v15_after_rewind"));
+    EXPECT_EQ(COUCHSTORE_ERROR_DOC_NOT_FOUND, read("v15"));
+}
+
+TEST_F(CouchstoreEncryptedFormatTest, NewFileIsV15) {
+    std::filesystem::remove(filePath);
+    ASSERT_EQ(COUCHSTORE_SUCCESS, open(COUCHSTORE_OPEN_FLAG_CREATE));
+    EXPECT_EQ(COUCH_DISK_VERSION_15, db->header.disk_version);
+    // Use a small segment size to exercise multiple segment keys
+    db->file.cipher_interval = COUCH_BLOCK_SIZE;
+    for (int ii = 0; ii < 200; ++ii) {
+        save("doc" + std::to_string(ii), false);
+    }
+    ASSERT_EQ(COUCHSTORE_SUCCESS, couchstore_commit(db));
+    EXPECT_LT(2, db->file.ciphers.size());
+    close();
+
+    ASSERT_EQ(COUCHSTORE_SUCCESS, open(COUCHSTORE_OPEN_FLAG_RDONLY));
+    db->file.cipher_interval = COUCH_BLOCK_SIZE;
+    for (int ii = 0; ii < 200; ++ii) {
+        EXPECT_EQ(COUCHSTORE_SUCCESS, read("doc" + std::to_string(ii)));
+    }
+}
+
+/// The file-based rebalance scenario after upgrading: a version 14 file
+/// that has not been written to since is copied, then both copies append.
+TEST_F(CouchstoreEncryptedFormatTest, CopiedV14FileAppendsDoNotShareKeystream) {
+    checkCopiesDoNotShareKeystream();
+}
+
+TEST_F(CouchstoreEncryptedFormatTest, CopiedV15FileAppendsDoNotShareKeystream) {
+    std::filesystem::remove(filePath);
+    ASSERT_EQ(COUCHSTORE_SUCCESS, open(COUCHSTORE_OPEN_FLAG_CREATE));
+    ASSERT_EQ(COUCHSTORE_SUCCESS, couchstore_commit(db));
+    close();
+    checkCopiesDoNotShareKeystream();
+}
+
+TEST_F(CouchstoreEncryptedFormatTest, SegmentsUseDifferentKeys) {
+    std::filesystem::remove(filePath);
+    ASSERT_EQ(COUCHSTORE_SUCCESS, open(COUCHSTORE_OPEN_FLAG_CREATE));
+    db->file.cipher_interval = COUCH_BLOCK_SIZE;
+    const int numDocs = 200;
+    for (int ii = 0; ii < numDocs; ++ii) {
+        save("doc" + std::to_string(ii), false);
+    }
+    ASSERT_EQ(COUCHSTORE_SUCCESS, couchstore_commit(db));
+
+    // Collect the offsets of the document bodies
+    std::vector<std::pair<std::string, cs_off_t>> bodies;
+    for (int ii = 0; ii < numDocs; ++ii) {
+        const auto id = "doc" + std::to_string(ii);
+        DocInfo* info = nullptr;
+        ASSERT_EQ(COUCHSTORE_SUCCESS,
+                  couchstore_docinfo_by_id(db, id.data(), id.size(), &info));
+        bodies.emplace_back(id, info->bp);
+        couchstore_free_docinfo(info);
+    }
+
+    // Swap the keys of the first two segments containing bodies. If each
+    // segment uses its own key, bodies in those two segments must fail MAC
+    // verification, while all other bodies are still readable.
+    const uint64_t segA = bodies.front().second / COUCH_BLOCK_SIZE;
+    const uint64_t segB = segA + 1;
+    ASSERT_LT(segB, bodies.back().second / COUCH_BLOCK_SIZE);
+    db->file.ciphers.clear();
+    db->file.get_cipher(segA * COUCH_BLOCK_SIZE);
+    db->file.get_cipher(segB * COUCH_BLOCK_SIZE);
+    std::swap(db->file.ciphers.at(segA + 1), db->file.ciphers.at(segB + 1));
+    int swapped = 0;
+    int unaffected = 0;
+    for (const auto& [id, bp] : bodies) {
+        const uint64_t seg = bp / COUCH_BLOCK_SIZE;
+        char* buf = nullptr;
+        const int len = pread_bin(&db->file, bp, &buf);
+        if (seg == segA || seg == segB) {
+            ++swapped;
+            EXPECT_EQ(COUCHSTORE_ERROR_CHECKSUM_FAIL, len) << id;
+        } else {
+            ++unaffected;
+            ASSERT_LT(0, len) << id;
+            EXPECT_EQ("value of " + id, std::string_view(buf, len));
+        }
+        cb_free(buf);
+    }
+    EXPECT_LT(0, swapped);
+    EXPECT_LT(0, unaffected);
+
+    // With the correct keys all bodies can be read again
+    db->file.ciphers.clear();
+    for (const auto& [id, bp] : bodies) {
+        char* buf = nullptr;
+        const int len = pread_bin(&db->file, bp, &buf);
+        ASSERT_LT(0, len) << id;
+        EXPECT_EQ("value of " + id, std::string_view(buf, len));
+        cb_free(buf);
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(Parameterised, CouchstoreMetadataTest,

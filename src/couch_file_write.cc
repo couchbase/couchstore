@@ -15,6 +15,7 @@
  */
 #include "couchstore_config.h"
 
+#include "bitfield.h"
 #include "crc32.h"
 #include "crypto.h"
 #include "internal.h"
@@ -184,27 +185,44 @@ static couchstore_error_t write_encrypted(tree_file* file,
                                           const sized_buf* buf,
                                           cs_off_t* pos,
                                           size_t* disk_size) {
+    // Always write version 15 chunks: encrypted with the key of the
+    // segment they are written to, with a random nonce, and the offset
+    // authenticated as associated data
     try {
+        folly::small_vector<char, COUCH_BLOCK_SIZE> buffer;
         const auto writePos = file->pos;
-        const size_t macSize = file->cipher->getMacSize();
-        const size_t chunkLen = buf->size + macSize;
-        const size_t diskSize = chunkLen + sizeof(uint32_t);
-        std::unique_ptr<char, cb_free_deleter> chunk{
-                reinterpret_cast<char*>(cb_malloc(diskSize))};
-        if (!chunk) {
-            return COUCHSTORE_ERROR_ALLOC_FAIL;
-        }
-        // Prefix with chunk length
-        *reinterpret_cast<uint32_t*>(chunk.get()) =
-                htonl(gsl::narrow<uint32_t>(chunkLen));
-        char* encrypted = chunk.get() + sizeof(uint32_t);
-        file->cipher->encrypt(offset2nonce(writePos),
-                              {encrypted, buf->size},
-                              {encrypted + buf->size, macSize},
-                              {buf->buf, buf->size});
+        auto& cipher = file->get_cipher(writePos);
+        const auto ad = encode_raw64(offset2nonce(writePos));
+        const auto macSize = cipher.getMacSize();
+        const auto nonceSize = cipher.getNonceSize();
+        const auto payloadSize = buf->size + macSize + nonceSize;
 
-        sized_buf chunkBuf{chunk.get(), diskSize};
-        auto written =
+        if (payloadSize >= (1UL << 31)) {
+            log_last_internal_error(
+                    "Couchstore::write_encrypted() "
+                    "size:%zu too big",
+                    payloadSize);
+            return COUCHSTORE_ERROR_INVALID_ARGUMENTS;
+        }
+
+        buffer.resize(payloadSize + sizeof(uint32_t));
+        const auto ct = buffer.data() + sizeof(uint32_t);
+        const auto mac = ct + buf->size;
+        const auto nonce = mac + macSize;
+        cb::crypto::randomBytes({nonce, nonceSize});
+        cipher.encrypt({nonce, nonceSize},
+                       {ct, buf->size},
+                       {mac, macSize},
+                       {buf->buf, buf->size},
+                       {reinterpret_cast<const char*>(&ad), sizeof(ad)});
+        // Prefix with ciphertext size, with the highest bit set to mark a
+        // version 15 chunk
+        auto chunkLen = gsl::narrow_cast<uint32_t>(payloadSize) | 0x80000000;
+        chunkLen = htonl(chunkLen);
+        memcpy(buffer.data(), &chunkLen, sizeof(chunkLen));
+
+        sized_buf chunkBuf{buffer.data(), buffer.size()};
+        const auto written =
                 raw_write(DiskBlockType::Data, file, &chunkBuf, writePos);
         if (written < 0) {
             return static_cast<couchstore_error_t>(written);
@@ -214,9 +232,11 @@ static couchstore_error_t write_encrypted(tree_file* file,
             *pos = writePos;
         }
         if (disk_size) {
-            *disk_size = diskSize;
+            *disk_size = buffer.size();
         }
         return COUCHSTORE_SUCCESS;
+    } catch (const std::bad_alloc&) {
+        return COUCHSTORE_ERROR_ALLOC_FAIL;
     } catch (const std::exception& ex) {
         log_last_internal_error("Couchstore::write_encrypted() %s", ex.what());
         return COUCHSTORE_ERROR_ENCRYPT;
@@ -227,7 +247,7 @@ couchstore_error_t db_write_buf(tree_file* file,
                                 const sized_buf* buf,
                                 cs_off_t* pos,
                                 size_t* disk_size) {
-    if (file->cipher) {
+    if (file->cipher_kind != cb::crypto::Cipher::None) {
         return write_encrypted(file, buf, pos, disk_size);
     }
 
