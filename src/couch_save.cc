@@ -120,13 +120,26 @@ static int seq_action_compare(const void *actv1, const void *actv2)
 }
 
 struct index_update_ctx {
-    index_update_ctx(couchfile_modify_action* seqacts, fatbuf& deltermbuf)
-        : seqacts(seqacts), deltermbuf(deltermbuf) {
+    index_update_ctx(couchfile_modify_action* seqacts,
+                     sized_buf* delbufs,
+                     char* delseqs,
+                     size_t numdocs)
+        : seqacts(seqacts),
+          delbufs(delbufs),
+          delseqs(delseqs),
+          numdocs(numdocs) {
     }
     couchfile_modify_action* seqacts = nullptr;
     size_t actpos = 0;
     size_t valpos = 0;
-    fatbuf& deltermbuf;
+    /** Keys for the seq tree removes (one per document) */
+    sized_buf* delbufs = nullptr;
+    /** Storage for the 6 byte seqno each of the delbufs points to */
+    char* delseqs = nullptr;
+    /** The number of entries in delbufs (and delseqs) */
+    size_t numdocs = 0;
+    /** The number of delbufs used */
+    size_t delpos = 0;
 };
 
 static couchstore_error_t idfetch_update_cb(couchfile_modify_request*,
@@ -145,18 +158,13 @@ static couchstore_error_t idfetch_update_cb(couchfile_modify_request*,
     const raw_id_index_value *raw = (raw_id_index_value*) v->buf;
     uint64_t oldseq = decode_raw48(raw->db_seq);
 
-    auto* delbuf = static_cast<sized_buf*>(
-            fatbuf_get(&ctx->deltermbuf, sizeof(sized_buf)));
-
-    if (!delbuf) {
+    if (ctx->delpos >= ctx->numdocs) {
         return COUCHSTORE_ERROR_ALLOC_FAIL;
     }
-
-    delbuf->buf = static_cast<char*>(fatbuf_get(&ctx->deltermbuf, 6));
-    if (!delbuf->buf) {
-        return COUCHSTORE_ERROR_ALLOC_FAIL;
-    }
+    auto* delbuf = &ctx->delbufs[ctx->delpos];
+    delbuf->buf = ctx->delseqs + (ctx->delpos * 6);
     delbuf->size = 6;
+    ctx->delpos++;
     encode_raw48(oldseq, (raw_48*)delbuf->buf);
 
     ctx->seqacts[ctx->actpos].setType(ACTION_REMOVE);
@@ -183,10 +191,14 @@ static couchstore_error_t update_indexes(Db* db,
      *
      * 1 x sizeof(couchfile_modify_action) for id tree FetchInserts
      *
-     * 1 x sizeof(sized_buf) for the delbuf sized_buffer created in
+     * 1 x sizeof(sized_buf) for the delbuf sized_buffer used in
      *     idfetch_update_cb
      * 1 x 6 bytes for the seqno of the item to remove from the seq tree pointed
-     *     to by the delbuf created in idfetch_update_cb
+     *     to by the delbuf used in idfetch_update_cb
+     *
+     * The sized_bufs are kept in one array (placed directly after the
+     * couchfile_modify_action arrays) and the seqnos in a separate area
+     * after it, so that each sized_buf is correctly aligned.
      */
     const size_t size =
             2 * sizeof(couchfile_modify_action) + sizeof(sized_buf) + 6;
@@ -200,7 +212,12 @@ static couchstore_error_t update_indexes(Db* db,
             actbuf.get(), numdocs * sizeof(couchfile_modify_action)));
     auto* idacts = static_cast<couchfile_modify_action*>(fatbuf_get(
             actbuf.get(), numdocs * sizeof(couchfile_modify_action)));
-    if (!idacts || !seqacts) {
+    static_assert(sizeof(couchfile_modify_action) % alignof(sized_buf) == 0,
+                  "The delbufs array must be correctly aligned");
+    auto* delbufs = static_cast<sized_buf*>(
+            fatbuf_get(actbuf.get(), numdocs * sizeof(sized_buf)));
+    auto* delseqs = static_cast<char*>(fatbuf_get(actbuf.get(), numdocs * 6));
+    if (!idacts || !seqacts || !delbufs || !delseqs) {
         return COUCHSTORE_ERROR_ALLOC_FAIL;
     }
 
@@ -224,7 +241,7 @@ static couchstore_error_t update_indexes(Db* db,
     }
 
     // Update the by id index
-    index_update_ctx fetcharg(seqacts, *actbuf);
+    index_update_ctx fetcharg(seqacts, delbufs, delseqs, numdocs);
     couchfile_modify_request idrq;
     idrq.cmp.compare = ebin_cmp;
     idrq.file = &db->file;
