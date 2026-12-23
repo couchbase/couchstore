@@ -14,7 +14,16 @@
 #include <stdio.h>
 #include <platform/cbassert.h>
 
-#define ALIGNMENT 4                 // Byte alignment of blocks; must be a power of 2
+#include <algorithm>
+#include <cstddef>
+
+/**
+ * Byte alignment of blocks returned by arena_alloc(). Must be a power of 2,
+ * and large enough for any type allocated from the arena (the btree structs
+ * contain pointers and size_t members which need 8 byte alignment on 64 bit
+ * platforms).
+ */
+#define ALIGNMENT alignof(std::max_align_t)
 #define PAGE_SIZE 4096              // Chunk allocation will be rounded to a multiple of this
 #define DEFAULT_CHUNK_SIZE 32768    // Used if 0 is passed to new_arena
 #define LOG_STATS 0                 // Set to 1 to log info about allocations when arenas are freed
@@ -24,6 +33,12 @@ typedef struct arena_chunk {
     size_t size;                    // Size of available bytes after this header
 } arena_chunk;
 
+static_assert((ALIGNMENT & (ALIGNMENT - 1)) == 0,
+              "ALIGNMENT must be a power of 2");
+// The first block in a chunk starts right after the header, and the chunk
+// itself comes from cb_malloc() (which is aligned for any type)
+static_assert(sizeof(arena_chunk) % ALIGNMENT == 0,
+              "The chunk header must preserve the alignment of the chunk");
 
 struct arena {
     char* next_block;           // Next block to be allocated in cur_chunk (if there's room)
@@ -134,12 +149,22 @@ void* arena_alloc_unaligned(arena* a, size_t size)
 
 void* arena_alloc(arena* a, size_t size)
 {
-    int padding = ((intptr_t)a->next_block & (ALIGNMENT - 1));
-    if (padding == 0) {
-        return arena_alloc_unaligned(a, size);
+    if (a->next_block && a->next_block < a->end) {
+        // Skip forward to the next aligned address in the current chunk.
+        // The padding must be applied here and not added to the returned
+        // pointer, as arena_alloc_unaligned() may need to allocate a new
+        // chunk (whose start is already aligned). If the padding doesn't
+        // fit in the current chunk, move to the end of the chunk so that
+        // the block is allocated from a new chunk.
+        const auto misalignment =
+                reinterpret_cast<uintptr_t>(a->next_block) & (ALIGNMENT - 1);
+        if (misalignment != 0) {
+            const size_t padding = ALIGNMENT - misalignment;
+            const auto remaining = static_cast<size_t>(a->end - a->next_block);
+            a->next_block += std::min(padding, remaining);
+        }
     }
-    padding = ALIGNMENT - padding;
-    return (char*)arena_alloc_unaligned(a, size + padding) + padding;
+    return arena_alloc_unaligned(a, size);
 }
 
 void arena_free(arena* a, void* block)

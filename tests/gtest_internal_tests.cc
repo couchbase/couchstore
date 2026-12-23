@@ -31,8 +31,11 @@
 #include <platform/dirutils.h>
 
 #include <fmt/format.h>
+#include <cstddef>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <queue>
 #include <random>
 #include <string_view>
@@ -43,6 +46,7 @@
  *       at the end of all above includes. Otherwise it causes
  *       compilation failure (in file_ops.h) on Windows.
  */
+#include "src/arena.h"
 #include "src/couch_btree.h"
 #include "src/exception.h"
 #include "src/fatbuf.h"
@@ -2895,4 +2899,32 @@ TEST_F(CouchstoreInternalTest, CorruptBlockPrefixInDocument) {
                            "block prefix:1 expected:0 pos:" +
                            std::to_string(info->bp + 8) + " "));
     couchstore_free_docinfo(info);
+}
+
+/**
+ * Verify that arena_alloc() returns memory aligned for any type, including
+ * when the allocation has to be served from a new chunk (or from a chunk of
+ * its own because it is bigger than the arena's chunk size). The arena is
+ * used to allocate structs containing pointers and size_t members, which
+ * must not be placed at misaligned addresses.
+ */
+TEST(ArenaTest, AllocIsAligned) {
+    constexpr auto alignment = alignof(std::max_align_t);
+    std::unique_ptr<arena, arena_deleter> a(new_arena(256));
+    ASSERT_TRUE(a);
+
+    for (size_t ii = 1; ii < 2000; ++ii) {
+        // Misalign the arena's next block, then perform an aligned
+        // allocation which eventually needs a new chunk
+        auto* unaligned = arena_alloc_unaligned(a.get(), ii % 7);
+        ASSERT_TRUE(unaligned || ii % 7 == 0);
+        const auto size = (ii % 3 == 0) ? 1000 : (ii % 61) + 1;
+        auto* block = arena_alloc(a.get(), size);
+        ASSERT_NE(nullptr, block);
+        EXPECT_EQ(0, reinterpret_cast<uintptr_t>(block) % alignment)
+                << "ii:" << ii << " size:" << size;
+        // Write to the whole block so that ASan can verify the block is
+        // within the allocated memory
+        std::memset(block, 0xff, size);
+    }
 }
